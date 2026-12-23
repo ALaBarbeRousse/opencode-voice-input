@@ -16,11 +16,11 @@ if [ "$SRC_DIR" != "$PLUGIN_DIR" ]; then
 fi
 
 mkdir -p "$DATA_DIR/bin" "$DATA_DIR/models" "$DATA_DIR/sounds"
-install -m 755 "$PLUGIN_DIR/assets/bin/transcribe-cli" "$DATA_DIR/bin/transcribe-cli"
-install -m 644 "$PLUGIN_DIR/assets/bin/ptt-listener.py" "$DATA_DIR/bin/ptt-listener.py"
-install -m 644 "$PLUGIN_DIR/assets/bin/voice-recorder.py" "$DATA_DIR/bin/voice-recorder.py"
-install -m 644 "$PLUGIN_DIR/assets/sounds/start.wav" "$DATA_DIR/sounds/start.wav"
-install -m 644 "$PLUGIN_DIR/assets/sounds/stop.wav" "$DATA_DIR/sounds/stop.wav"
+install -m 755 "$PLUGIN_DIR/gui/assets/bin/transcribe-cli" "$DATA_DIR/bin/transcribe-cli"
+install -m 644 "$PLUGIN_DIR/gui/assets/bin/ptt-listener.py" "$DATA_DIR/bin/ptt-listener.py"
+install -m 644 "$PLUGIN_DIR/gui/assets/bin/voice-recorder.py" "$DATA_DIR/bin/voice-recorder.py"
+install -m 644 "$PLUGIN_DIR/gui/assets/sounds/start.wav" "$DATA_DIR/sounds/start.wav"
+install -m 644 "$PLUGIN_DIR/gui/assets/sounds/stop.wav" "$DATA_DIR/sounds/stop.wav"
 
 echo
 echo "Проверка зависимостей:"

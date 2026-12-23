@@ -1,6 +1,6 @@
 # Сторонние компоненты
 
-- **transcribe.cpp** (`assets/bin/transcribe-cli`, v0.6.0, собран из исходников)
+- **transcribe.cpp** (`gui/assets/bin/transcribe-cli`, v0.6.0, собран из исходников)
   — https://github.com/handy-computer/transcribe.cpp — лицензия MIT.
   Исходный код и лицензия доступны в репозитории проекта.
 

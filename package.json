@@ -1,0 +1,36 @@
+{
+  "name": "opencode-voice-input",
+  "version": "1.3.0",
+  "description": "Offline push-to-talk voice input plugin for OpenCode Desktop (Rune): GigaAM v4 + Parakeet via transcribe.cpp, auto-download models, optional spoken replies.",
+  "license": "MIT",
+  "type": "module",
+  "author": "Sergey Krasilnikov (ALaBarbeRousse)",
+  "homepage": "https://github.com/ALaBarbeRousse/opencode-voice-input",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ALaBarbeRousse/opencode-voice-input.git"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "voice-input",
+    "speech-to-text",
+    "dictation",
+    "gigaam",
+    "parakeet",
+    "transcribe-cpp",
+    "offline-stt",
+    "linux"
+  ],
+  "files": [
+    "gui",
+    "README.md",
+    "README.en.md",
+    "LICENSE",
+    "THIRD-PARTY-NOTICES.md",
+    "install.sh"
+  ],
+  "exports": {
+    "./gui-experimental": "./gui/plugin.toml"
+  }
+}

@@ -10,7 +10,7 @@
   - **GigaAM v4 E2E-RNN-T Q8_0** (ru+en) — основной, очень быстрый (~0,2–0,5 с на фразу);
   - **Parakeet TDT 0.6B v3 Q8_0** — мультиязычный fallback и модель для принудительного режима (команда в палитре).
 - **Озвучка ответов:** если финальный ответ ассистента — одно короткое предложение (≤ 220 символов, без блоков кода и таблиц), он читается через `piper-say` (голос настраивается).
-- **Автозагрузка:** при старте плагин сам копирует недостающие бинарники/скрипты/звуки из `assets/` в `~/.local/share/voice-input` и скачивает отсутствующие модели с Hugging Face (с проверкой SHA-256 и прогрессом).
+- **Автозагрузка:** при старте плагин сам копирует недостающие бинарники/скрипты/звуки из `gui/assets/` в `~/.local/share/voice-input` и скачивает отсутствующие модели с Hugging Face (с проверкой SHA-256 и прогрессом).
 
 ## Требования
 
@@ -33,7 +33,7 @@ git clone https://github.com/ALaBarbeRousse/opencode-voice-input.git \
 ~/.config/opencode/plugins/voice-input/install.sh || true
 ```
 
-При первом запуске OpenCode Desktop покажет запрос на включение плагина (capability `process`) — подтверди его. Модели скачаются автоматически при старте (GigaAM ~255 МБ + Parakeet ~740 МБ) с тостом прогресса.
+При первом запуске OpenCode Desktop покажет запрос на включение плагина (capability `process`) — подтверди его. Недостающие скрипты/звуки/бинарь и модели скачаются автоматически при старте (GigaAM ~255 МБ + Parakeet ~740 МБ) с проверкой SHA-256 и тостом прогресса для моделей.
 
 Если папка плагина называется иначе, укажи её в `~/.config/opencode/opencode.jsonc`:
 
@@ -43,7 +43,7 @@ git clone https://github.com/ALaBarbeRousse/opencode-voice-input.git \
 }
 ```
 
-или через options:
+или через options (например, чтобы зафиксировать язык интерфейса плагина):
 
 ```jsonc
 {
@@ -72,10 +72,10 @@ git clone https://github.com/ALaBarbeRousse/opencode-voice-input.git \
 ## Как это устроено
 
 - `init.js` — GUI-плагин OpenCode: плашка в композере, PTT-логика, выбор модели, вставка/отправка текста, TTS-ответы, загрузка моделей.
-- `assets/bin/ptt-listener.py` — слушает клавиатуры через `/dev/input` (без grab) и печатает события `down/start/stop/cancel`.
-- `assets/bin/voice-recorder.py` — пишет микрофон через PyAudio в WAV 16 кГц моно; следит за `pactl subscribe` и сообщает `route-ready`, когда гарнитура переключилась в профиль с микрофоном.
-- `assets/bin/transcribe-cli` — бинарь, собранный из [handy-computer/transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) v0.6.0 (CPU-only).
-- `assets/sounds/start.wav`, `stop.wav` — сигналы (две ноты: старт низкая→высокая, стоп высокая→низкая; стоп тише на 6 дБ).
+- `gui/assets/bin/ptt-listener.py` — слушает клавиатуры через `/dev/input` (без grab) и печатает события `down/start/stop/cancel`.
+- `gui/assets/bin/voice-recorder.py` — пишет микрофон через PyAudio в WAV 16 кГц моно; следит за `pactl subscribe` и сообщает `route-ready`, когда гарнитура переключилась в профиль с микрофоном.
+- `gui/assets/bin/transcribe-cli` — бинарь, собранный из [handy-computer/transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) v0.6.0 (CPU-only).
+- `gui/assets/sounds/start.wav`, `stop.wav` — сигналы (две ноты: старт низкая→высокая, стоп высокая→низкая; стоп тише на 6 дБ).
 
 Данные во время работы (`~/.local/share/rune-opencode.stable/plugin-data/voice-input/`):
 - `recordings/rec-*.wav` — последние 10 записей;

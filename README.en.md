@@ -8,7 +8,7 @@ Offline push-to-talk voice input for **OpenCode Desktop (Rune)** — no Handy, n
   - **GigaAM v4 E2E-RNN-T Q8_0** (ru+en) — primary model, very fast (~0.2–0.5 s per phrase);
   - **Parakeet TDT 0.6B v3 Q8_0** — multilingual fallback and the model used by the forced multilingual command in the palette.
 - **Spoken replies:** if the assistant's final reply is a single short sentence (≤ 220 characters, no code blocks or tables), it is read aloud via `piper-say` (voice is configurable).
-- **Auto-bootstrap:** on startup the plugin copies missing binaries/scripts/sounds from `assets/` into `~/.local/share/voice-input` and downloads missing models from Hugging Face with SHA-256 verification and a progress toast.
+- **Auto-bootstrap:** on startup the plugin copies missing binaries/scripts/sounds from `gui/assets/` into `~/.local/share/voice-input` and downloads missing models from Hugging Face with SHA-256 verification and a progress toast.
 
 ## Requirements
 
@@ -22,6 +22,14 @@ Offline push-to-talk voice input for **OpenCode Desktop (Rune)** — no Handy, n
 
 ## Installation
 
+Via the OpenCode CLI (recommended):
+
+```bash
+opencode plugin add github:ALaBarbeRousse/opencode-voice-input
+```
+
+Or manually:
+
 ```bash
 # 1. Clone into OpenCode's plugins directory
 git clone https://github.com/ALaBarbeRousse/opencode-voice-input.git \
@@ -31,7 +39,7 @@ git clone https://github.com/ALaBarbeRousse/opencode-voice-input.git \
 ~/.config/opencode/plugins/voice-input/install.sh
 ```
 
-On first launch OpenCode Desktop asks you to enable the plugin (capability `process`) — confirm it. Models are downloaded automatically on startup (GigaAM ~255 MB + Parakeet ~740 MB) with a progress toast.
+On first launch OpenCode Desktop asks you to enable the plugin (capability `process`) — confirm it. Missing scripts/sounds/binary and models are downloaded automatically on startup (GigaAM ~255 MB + Parakeet ~740 MB) with SHA-256 verification and a progress toast for models.
 
 If the plugin folder has a different name, reference it in `~/.config/opencode/opencode.jsonc`:
 
@@ -51,7 +59,7 @@ Or pass options:
       "options": {
         "lang": "en",
         "rootDir": "/custom/path/voice-input",
-        "assetsDir": "/custom/path/voice-input/assets",
+        "assetsDir": "/custom/path/voice-input/gui/assets",
         "piperSay": "/path/to/piper-say",
         "piperVoice": "/path/to/voice.onnx"
       }
@@ -73,10 +81,10 @@ Or pass options:
 ## How it works
 
 - `init.js` — OpenCode GUI plugin: composer pill, PTT state machine, model selection, text insertion/submission, TTS replies, model downloads, localization.
-- `assets/bin/ptt-listener.py` — reads keyboards via `/dev/input` (without grabbing) and prints `down/start/stop/cancel` events.
-- `assets/bin/voice-recorder.py` — records the microphone via PyAudio into 16 kHz mono WAV; watches `pactl subscribe` and reports `route-ready` when the headset has switched to the microphone (HFP) profile.
-- `assets/bin/transcribe-cli` — binary built from [handy-computer/transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) v0.6.0 (CPU-only).
-- `assets/sounds/start.wav`, `stop.wav` — cues (two notes: start low→high, stop high→low; stop is 6 dB quieter).
+- `gui/assets/bin/ptt-listener.py` — reads keyboards via `/dev/input` (without grabbing) and prints `down/start/stop/cancel` events.
+- `gui/assets/bin/voice-recorder.py` — records the microphone via PyAudio into 16 kHz mono WAV; watches `pactl subscribe` and reports `route-ready` when the headset has switched to the microphone (HFP) profile.
+- `gui/assets/bin/transcribe-cli` — binary built from [handy-computer/transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) v0.6.0 (CPU-only).
+- `gui/assets/sounds/start.wav`, `stop.wav` — cues (two notes: start low→high, stop high→low; stop is 6 dB quieter).
 
 Runtime data (`~/.local/share/rune-opencode.stable/plugin-data/voice-input/`):
 - `recordings/rec-*.wav` — last 10 recordings;

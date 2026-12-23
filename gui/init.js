@@ -40,7 +40,7 @@ module.exports = plugin.defineWindow((ctx) => {
   })()
   const opt = ctx.options || {}
   const ROOT = opt.rootDir ? String(opt.rootDir) : `${HOME}/.local/share/voice-input`
-  const ASSETS = opt.assetsDir ? String(opt.assetsDir) : `${HOME}/.config/opencode/plugins/voice-input/assets`
+  const ASSETS = opt.assetsDir ? String(opt.assetsDir) : `${HOME}/.config/opencode/plugins/voice-input/gui/assets`
   const CLI = `${ROOT}/bin/transcribe-cli`
   const LISTENER = `${ROOT}/bin/ptt-listener.py`
   const RECORDER = `${ROOT}/bin/voice-recorder.py`
@@ -238,19 +238,36 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function ensureBaseAssets() {
+    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.3.0/gui/assets"
     const items = [
-      [`${ROOT}/bin/transcribe-cli`, `${ASSETS}/bin/transcribe-cli`, true],
-      [`${ROOT}/bin/ptt-listener.py`, `${ASSETS}/bin/ptt-listener.py`, false],
-      [`${ROOT}/bin/voice-recorder.py`, `${ASSETS}/bin/voice-recorder.py`, false],
-      [`${ROOT}/sounds/start.wav`, `${ASSETS}/sounds/start.wav`, false],
-      [`${ROOT}/sounds/stop.wav`, `${ASSETS}/sounds/stop.wav`, false],
+      { dest: `${ROOT}/bin/transcribe-cli`, src: `${ASSETS}/bin/transcribe-cli`, url: `${RAW}/bin/transcribe-cli`, sha: "9abe5a2eb1ef63612c407194345183527677bba6f69bf2274db9e47c49751076", mode: "755" },
+      { dest: `${ROOT}/bin/ptt-listener.py`, src: `${ASSETS}/bin/ptt-listener.py`, url: `${RAW}/bin/ptt-listener.py`, sha: "c9814cad81f91870cd361fa837650ced27f27798c0ccb36fe56e3bf394df08ca", mode: "644" },
+      { dest: `${ROOT}/bin/voice-recorder.py`, src: `${ASSETS}/bin/voice-recorder.py`, url: `${RAW}/bin/voice-recorder.py`, sha: "0a6d64a19e9b770e77e73ee01c5a689581a5323c4557c1d572182da53cb81e49", mode: "644" },
+      { dest: `${ROOT}/sounds/start.wav`, src: `${ASSETS}/sounds/start.wav`, url: `${RAW}/sounds/start.wav`, sha: "f36048517cbb40f172f17469c9d1482c4b83be44944a41938d82ba204e4c446a", mode: "644" },
+      { dest: `${ROOT}/sounds/stop.wav`, src: `${ASSETS}/sounds/stop.wav`, url: `${RAW}/sounds/stop.wav`, sha: "c7bd15f61f273a24eb0501e724342704248ee3dbd70149fc0ad21d8a34276f87", mode: "644" },
     ]
-    for (const [dest, src, executable] of items) {
-      if (await fileReady(dest)) continue
+    for (const it of items) {
+      if (await fileReady(it.dest)) continue
+      let installed = false
       try {
-        await Process.RunAsync({ program: "/usr/bin/install", args: ["-D", ...(executable ? ["-m", "755"] : []), src, dest], timeout: 15 })
+        const r = await Process.RunAsync({ program: "/usr/bin/install", args: ["-D", "-m", it.mode, it.src, it.dest], timeout: 15 })
+        installed = !!(r && r.ok)
+      } catch {}
+      if (installed) continue
+      try {
+        const dir = it.dest.slice(0, it.dest.lastIndexOf("/"))
+        await Process.RunAsync({ program: "/usr/bin/mkdir", args: ["-p", dir], timeout: 5 })
+        const part = `${it.dest}.part`
+        const dl = await Process.RunAsync({ program: "/usr/bin/curl", args: ["-sSL", "--fail", "--retry", "3", "-o", part, it.url], timeout: 120 })
+        if (!dl.ok) throw new Error(`curl exit ${dl.code}`)
+        const sum = await Process.RunAsync({ program: "/usr/bin/sha256sum", args: [part], timeout: 30 })
+        const got = ((sum.stdout || "").trim().split(/\s+/)[0] || "").toLowerCase()
+        if (got !== it.sha) throw new Error("sha256 mismatch")
+        await Process.RunAsync({ program: "/bin/mv", args: ["-f", part, it.dest], timeout: 10 })
+        await Process.RunAsync({ program: "/bin/chmod", args: [it.mode, it.dest], timeout: 5 })
+        log("asset downloaded:", it.dest)
       } catch (e) {
-        log("asset install failed:", dest, String(e && e.message ? e.message : e))
+        log("asset install/download failed:", it.dest, String(e && e.message ? e.message : e))
       }
     }
   }
