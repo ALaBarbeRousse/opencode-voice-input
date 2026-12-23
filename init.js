@@ -63,6 +63,94 @@ module.exports = plugin.defineWindow((ctx) => {
   const PIPER_SAY = opt.piperSay || `${HOME}/.local/bin/piper-say`
   const PIPER_VOICE = opt.piperVoice || `${HOME}/.local/share/piper/voices/ru_RU-irina-medium.onnx`
 
+  // Локализация: options.lang = "ru" | "en" | "auto" (по App.Locale()).
+  const LOCALE = (() => {
+    const lang = opt.lang ? String(opt.lang).toLowerCase() : ""
+    if (lang === "ru" || lang === "en") return lang
+    try {
+      const l = String(App.Locale() || "").toLowerCase()
+      if (l.startsWith("ru")) return "ru"
+    } catch {}
+    return "en"
+  })()
+  const I18N = {
+    ru: {
+      appTitle: "Голосовой ввод",
+      toastRec: "● Запись…",
+      toastRelease: "Отпустите любой из двух Ctrl — текст отправится",
+      toastClickStop: "Нажмите ещё раз — текст распознается и отправится",
+      modelDownloading: "Загрузка модели {0}…",
+      mb: "МБ",
+      modelLoaded: "Модель загружена",
+      modelLoadFailed: "Не удалось загрузить модель",
+      noModelsDownloading: "Модели ещё загружаются, подождите",
+      noModels: "Нет моделей распознавания",
+      saveFailed: "Запись не сохранилась",
+      parakeetDownloading: "Модель Parakeet ещё загружается",
+      noParakeet: "Нет модели Parakeet",
+      noComposer: "Нет активного поля ввода (откройте сессию или черновик)",
+      insertedEnter: "Текст вставлен — нажмите Enter",
+      nothingRecognized: "Ничего не распознано",
+      recordFailed: "Запись не удалась: {0}",
+      recorderNotStarted: "Рекордер не запущен",
+      recorderUnavailable: "Рекордер недоступен",
+      openSession: "Откройте сессию или черновик",
+      pillRecording: "🎤 запись{0}",
+      pillTranscribing: "🎤 распознавание{0}",
+      titleRecording: "Идёт запись (левый Ctrl + правый Ctrl); отпустите клавишу или нажмите",
+      titleTranscribing: "Распознавание текста",
+      pillIdle: "🎤 Голос",
+      titleIdle: "Удерживайте левый Ctrl и правый Ctrl и говорите; отпустите — отправится",
+      cmdToggleTitle: "Голосовой ввод: начать / остановить",
+      cmdToggleDesc: "Push-to-talk: левый Ctrl + правый Ctrl (удерживать), GigaAM v4 + Parakeet",
+      cmdToggleKeywords: "voice dictation microphone микрофон диктовка голос",
+      cmdGroup: "Голосовой ввод",
+      cmdMultiTitle: "Голосовой ввод: Parakeet (мультиязычный)",
+      cmdMultiDesc: "Запись с распознаванием Parakeet TDT 0.6B v3 (любой язык)",
+      cmdMultiKeywords: "voice dictation microphone parakeet мультиязычный",
+    },
+    en: {
+      appTitle: "Voice input",
+      toastRec: "● Recording…",
+      toastRelease: "Release either Ctrl key to send",
+      toastClickStop: "Click again — text will be recognized and sent",
+      modelDownloading: "Downloading {0} model…",
+      mb: "MB",
+      modelLoaded: "Model downloaded",
+      modelLoadFailed: "Model download failed",
+      noModelsDownloading: "Models are still downloading, please wait",
+      noModels: "No recognition models available",
+      saveFailed: "Recording was not saved",
+      parakeetDownloading: "Parakeet model is still downloading",
+      noParakeet: "Parakeet model not available",
+      noComposer: "No active composer (open a session or draft)",
+      insertedEnter: "Text inserted — press Enter",
+      nothingRecognized: "Nothing recognized",
+      recordFailed: "Recording failed: {0}",
+      recorderNotStarted: "Recorder is not running",
+      recorderUnavailable: "Recorder unavailable",
+      openSession: "Open a session or draft",
+      pillRecording: "🎤 recording{0}",
+      pillTranscribing: "🎤 recognizing{0}",
+      titleRecording: "Recording (left Ctrl + right Ctrl); release a key or click",
+      titleTranscribing: "Speech recognition",
+      pillIdle: "🎤 Voice",
+      titleIdle: "Hold left Ctrl + right Ctrl and speak; release to send",
+      cmdToggleTitle: "Voice input: start / stop",
+      cmdToggleDesc: "Push-to-talk: hold left Ctrl + right Ctrl, GigaAM v4 + Parakeet",
+      cmdToggleKeywords: "voice dictation microphone speech recognition",
+      cmdGroup: "Voice input",
+      cmdMultiTitle: "Voice input: Parakeet (multilingual)",
+      cmdMultiDesc: "Record and recognize with Parakeet TDT 0.6B v3 (any language)",
+      cmdMultiKeywords: "voice dictation microphone parakeet multilingual",
+    },
+  }
+  function T(key, ...args) {
+    let str = (I18N[LOCALE] && I18N[LOCALE][key]) || I18N.en[key] || key
+    for (let i = 0; i < args.length; i++) str = str.replace(`{${i}}`, String(args[i]))
+    return str
+  }
+
   // idle | arming (клавиши нажаты, ждём подтверждения удержания) |
   // recording | transcribing | finishing
   let mode = "idle"
@@ -133,7 +221,7 @@ module.exports = plugin.defineWindow((ctx) => {
     try {
       hideRecToast()
       recToast = Toast.Show({
-        title: "● Запись…",
+        title: T("toastRec"),
         description,
         duration: 30,
       })
@@ -180,7 +268,7 @@ module.exports = plugin.defineWindow((ctx) => {
       await Process.RunAsync({ program: "/usr/bin/mkdir", args: ["-p", `${ROOT}/models`], timeout: 5 })
       try {
         toast = Toast.Show({
-          title: `Загрузка модели ${d.label}…`,
+          title: T("modelDownloading", d.label),
           description: "0%",
           persistent: true,
         })
@@ -201,8 +289,8 @@ module.exports = plugin.defineWindow((ctx) => {
             try {
               if (toast) {
                 toast.Update({
-                  title: `Загрузка модели ${d.label}…`,
-                  description: `${pct}% (${(bytes / 1048576).toFixed(0)} / ${(d.size / 1048576).toFixed(0)} МБ)`,
+                  title: T("modelDownloading", d.label),
+                  description: `${pct}% (${(bytes / 1048576).toFixed(0)} / ${(d.size / 1048576).toFixed(0)} ${T("mb")})`,
                   persistent: true,
                 })
               }
@@ -222,7 +310,7 @@ module.exports = plugin.defineWindow((ctx) => {
         if (toast) toast.Dismiss()
       } catch {}
       try {
-        Toast.Success("Модель загружена", d.label)
+        Toast.Success(T("modelLoaded"), d.label)
       } catch {}
       log("model downloaded:", key)
     } catch (e) {
@@ -234,7 +322,7 @@ module.exports = plugin.defineWindow((ctx) => {
       } catch {}
       log("model download failed:", key, String(e && e.message ? e.message : e))
       try {
-        Toast.Error("Не удалось загрузить модель", `${d.label}: ${String(e && e.message ? e.message : e)}`)
+        Toast.Error(T("modelLoadFailed"), `${d.label}: ${String(e && e.message ? e.message : e)}`)
       } catch {}
     }
   }
@@ -283,7 +371,7 @@ module.exports = plugin.defineWindow((ctx) => {
     // Bluetooth (HFP) поднимается ещё ~0.4-0.5 c, и звук, отданный раньше,
     // гарнитура не проигрывает. Даём линку дозреть.
     task.delay(0.45, () => playCue("start"))
-    showRecToast("Отпустите любой из двух Ctrl — текст отправится")
+    showRecToast(T("toastRelease"))
   }
 
   function log(...args) {
@@ -294,7 +382,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
   function toastError(description) {
     try {
-      Toast.Error("Голосовой ввод", description)
+      Toast.Error(T("appTitle"), description)
     } catch {}
   }
 
@@ -448,7 +536,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
   async function recognizeAuto(wavPath, debug) {
     if (!modelPaths.gigaam && !modelPaths.parakeet) {
-      throw new Error(modelsDownloading ? "Модели ещё загружаются, подождите" : "Нет моделей распознавания")
+      throw new Error(modelsDownloading ? T("noModelsDownloading") : T("noModels"))
     }
     if (!modelPaths.gigaam) {
       const paraOnly = await transcribe(wavPath, modelPaths.parakeet, undefined, "p")
@@ -534,7 +622,7 @@ module.exports = plugin.defineWindow((ctx) => {
     setMode("transcribing")
     const multi = finishingMulti
     try {
-      if (!(await fileReady(path))) throw new Error("Запись не сохранилась")
+      if (!(await fileReady(path))) throw new Error(T("saveFailed"))
       const ts = Date.now()
       const debug = {
         ts: new Date(ts).toISOString(),
@@ -549,7 +637,7 @@ module.exports = plugin.defineWindow((ctx) => {
       let text = ""
       if (multi) {
         try {
-          if (!modelPaths.parakeet) throw new Error(modelsDownloading ? "Модель Parakeet ещё загружается" : "Нет модели Parakeet")
+          if (!modelPaths.parakeet) throw new Error(modelsDownloading ? T("parakeetDownloading") : T("noParakeet"))
           const p = await transcribe(path, modelPaths.parakeet, undefined, "p")
           debug.parakeet = p.text
           debug.ms.parakeet = p.ms
@@ -564,7 +652,7 @@ module.exports = plugin.defineWindow((ctx) => {
       await writeDebug(debug)
 
       if (!Composer.Active()) {
-        toastError("Нет активного поля ввода (откройте сессию или черновик)")
+        toastError(T("noComposer"))
         return
       }
       if (text) {
@@ -607,10 +695,10 @@ module.exports = plugin.defineWindow((ctx) => {
         }
         if (after.trim().length > 0) {
           log("not submitted; left in composer")
-          Toast.Info("Голосовой ввод", "Текст вставлен — нажмите Enter")
+          Toast.Info(T("appTitle"), T("insertedEnter"))
         }
       } else {
-        Toast.Info("Голосовой ввод", "Ничего не распознано")
+        Toast.Info(T("appTitle"), T("nothingRecognized"))
       }
     } catch (e) {
       log("error:", String(e && e.message ? e.message : e))
@@ -657,7 +745,7 @@ module.exports = plugin.defineWindow((ctx) => {
         hideRecToast()
         resetCaptureFlags()
         setMode("idle")
-        toastError("Запись не удалась: " + line.replace(/^error[- ]?/, "").slice(0, 140))
+        toastError(T("recordFailed", line.replace(/^error[- ]?/, "").slice(0, 140)))
       }
     }
   }
@@ -703,7 +791,7 @@ module.exports = plugin.defineWindow((ctx) => {
     if (mode !== "idle") return
     if (!windowFocused || !Composer.Active()) return
     if (!recProc) {
-      toastError("Рекордер не запущен")
+      toastError(T("recorderNotStarted"))
       return
     }
     stopSpeech()
@@ -713,7 +801,7 @@ module.exports = plugin.defineWindow((ctx) => {
     setMode("arming")
     if (!sendRec("start")) {
       setMode("idle")
-      toastError("Рекордер недоступен")
+      toastError(T("recorderUnavailable"))
     }
   }
 
@@ -758,11 +846,11 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     if (mode !== "idle") return
     if (!Composer.Active()) {
-      toastError("Откройте сессию или черновик")
+      toastError(T("openSession"))
       return
     }
     if (!recProc) {
-      toastError("Рекордер не запущен")
+      toastError(T("recorderNotStarted"))
       return
     }
     stopSpeech()
@@ -772,7 +860,7 @@ module.exports = plugin.defineWindow((ctx) => {
     setMode("recording")
     if (!sendRec("start")) {
       setMode("idle")
-      toastError("Рекордер недоступен")
+      toastError(T("recorderUnavailable"))
     }
   }
 
@@ -793,15 +881,15 @@ module.exports = plugin.defineWindow((ctx) => {
       const ell = ".".repeat(Math.max(1, Math.min(3, d)))
       if (m === "recording") {
         return {
-          label: `🎤 запись${ell}`,
+          label: T("pillRecording", ell),
           tone: "danger",
-          title: "Идёт запись (левый Ctrl + правый Ctrl); отпустите клавишу или нажмите",
+          title: T("titleRecording"),
         }
       }
       if (m === "transcribing" || m === "finishing") {
-        return { label: `🎤 распознавание${ell}`, tone: "accent", title: "Распознавание текста" }
+        return { label: T("pillTranscribing", ell), tone: "accent", title: T("titleTranscribing") }
       }
-      return { label: "🎤 Голос", title: "Удерживайте левый Ctrl и правый Ctrl и говорите; отпустите — отправится" }
+      return { label: T("pillIdle"), title: T("titleIdle") }
     },
     run: () => {
       void toggleByClick(false)
@@ -810,10 +898,10 @@ module.exports = plugin.defineWindow((ctx) => {
 
   ctx.AddCommand({
     id: "toggle",
-    title: "Голосовой ввод: начать / остановить",
-    description: "Push-to-talk: левый Ctrl + правый Ctrl (удерживать), GigaAM v4 + Parakeet",
-    keywords: "voice dictation microphone микрофон диктовка голос",
-    group: "Голосовой ввод",
+    title: T("cmdToggleTitle"),
+    description: T("cmdToggleDesc"),
+    keywords: T("cmdToggleKeywords"),
+    group: T("cmdGroup"),
     run: async () => {
       await toggleByClick(false)
     },
@@ -821,10 +909,10 @@ module.exports = plugin.defineWindow((ctx) => {
 
   ctx.AddCommand({
     id: "toggle-multi",
-    title: "Голосовой ввод: Parakeet (мультиязычный)",
-    description: "Запись с распознаванием Parakeet TDT 0.6B v3 (любой язык)",
-    keywords: "voice dictation microphone parakeet мультиязычный",
-    group: "Голосовой ввод",
+    title: T("cmdMultiTitle"),
+    description: T("cmdMultiDesc"),
+    keywords: T("cmdMultiKeywords"),
+    group: T("cmdGroup"),
     run: async () => {
       await toggleByClick(true)
     },

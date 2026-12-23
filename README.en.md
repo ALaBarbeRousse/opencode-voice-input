@@ -1,0 +1,96 @@
+# OpenCode Voice Input
+
+Offline push-to-talk voice input for **OpenCode Desktop (Rune)** — no Handy, no cloud services.
+
+- **Push-to-talk:** hold **left Ctrl + right Ctrl**, wait for the "low → high" cue, speak, release either key — "high → low" cue, the text is recognized, inserted into the composer and submitted.
+- **Indicator:** the composer pill always has a microphone: `🎤 Voice` → `🎤 recording.` / `..` / `...` → `🎤 recognizing.` / `..` / `...`.
+- **Recognition:** local CPU inference via [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp):
+  - **GigaAM v4 E2E-RNN-T Q8_0** (ru+en) — primary model, very fast (~0.2–0.5 s per phrase);
+  - **Parakeet TDT 0.6B v3 Q8_0** — multilingual fallback and the model used by the forced multilingual command in the palette.
+- **Spoken replies:** if the assistant's final reply is a single short sentence (≤ 220 characters, no code blocks or tables), it is read aloud via `piper-say` (voice is configurable).
+- **Auto-bootstrap:** on startup the plugin copies missing binaries/scripts/sounds from `assets/` into `~/.local/share/voice-input` and downloads missing models from Hugging Face with SHA-256 verification and a progress toast.
+
+## Requirements
+
+- Linux (`evdev` is used to catch key release globally; PipeWire/PulseAudio for audio).
+- OpenCode Desktop / Rune with GUI plugins (contract `1.22+`; tested on `opencode-rune 2.6.7`).
+- Your user in the `input` group (`sudo usermod -aG input $USER`, then re-login).
+- Python 3 with `python3-evdev` and `python3-pyaudio`.
+- `ydotool` plus a running `ydotoold` (sends Enter after inserting the text).
+- `pulseaudio-utils` (`paplay`, `pactl`), `curl`, coreutils (`stat`, `sha256sum`, `test`, `install`).
+- Optional: [piper](https://github.com/rhasspy/piper) and `~/.local/bin/piper-say` for spoken replies.
+
+## Installation
+
+```bash
+# 1. Clone into OpenCode's plugins directory
+git clone https://github.com/ALaBarbeRousse/opencode-voice-input.git \
+  ~/.config/opencode/plugins/voice-input
+
+# 2. (optional) check dependencies and install assets
+~/.config/opencode/plugins/voice-input/install.sh
+```
+
+On first launch OpenCode Desktop asks you to enable the plugin (capability `process`) — confirm it. Models are downloaded automatically on startup (GigaAM ~255 MB + Parakeet ~740 MB) with a progress toast.
+
+If the plugin folder has a different name, reference it in `~/.config/opencode/opencode.jsonc`:
+
+```jsonc
+{
+  "plugins": ["./plugins/voice-input"]
+}
+```
+
+Or pass options:
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "./plugins/voice-input",
+      "options": {
+        "lang": "en",
+        "rootDir": "/custom/path/voice-input",
+        "assetsDir": "/custom/path/voice-input/assets",
+        "piperSay": "/path/to/piper-say",
+        "piperVoice": "/path/to/voice.onnx"
+      }
+    }
+  ]
+}
+```
+
+`lang` can be `"ru"`, `"en"` or `"auto"` (default: follows the OpenCode interface language).
+
+## Usage
+
+- **Left Ctrl + right Ctrl** (hold ≥ 0.3 s): start cue, recording, release either key → stop cue → recognition → submit.
+- Pressing/releasing another key while holding (e.g. `Ctrl+Alt+T`), or releasing before confirmation, cancels the recording without sending.
+- **Click the `🎤 Voice` pill** — same as the hotkey, by mouse.
+- Palette command **"Voice input: Parakeet (multilingual)"** — records and recognizes with Parakeet instead of auto-selection.
+- Works only while the OpenCode window is focused; losing focus cancels the recording.
+
+## How it works
+
+- `init.js` — OpenCode GUI plugin: composer pill, PTT state machine, model selection, text insertion/submission, TTS replies, model downloads, localization.
+- `assets/bin/ptt-listener.py` — reads keyboards via `/dev/input` (without grabbing) and prints `down/start/stop/cancel` events.
+- `assets/bin/voice-recorder.py` — records the microphone via PyAudio into 16 kHz mono WAV; watches `pactl subscribe` and reports `route-ready` when the headset has switched to the microphone (HFP) profile.
+- `assets/bin/transcribe-cli` — binary built from [handy-computer/transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) v0.6.0 (CPU-only).
+- `assets/sounds/start.wav`, `stop.wav` — cues (two notes: start low→high, stop high→low; stop is 6 dB quieter).
+
+Runtime data (`~/.local/share/rune-opencode.stable/plugin-data/voice-input/`):
+- `recordings/rec-*.wav` — last 10 recordings;
+- `last-run.json`, `last-send.json`, `last-cue-start.json`, `last-cue-stop.json` — diagnostics.
+
+Models and binaries installed at runtime live in `~/.local/share/voice-input/`.
+
+## Limitations
+
+- Linux only (evdev listener; macOS/Windows need another way to catch key release).
+- OpenCode GUI Plugin API is experimental (contract 1.22).
+- Mixed "Russian + technical English terms" phrases may be misrecognized (GigaAM has no vocabulary biasing).
+- A Bluetooth headset switches A2DP → HFP on recording start; the start cue plays ~0.45 s after the profile-change event so the SCO link has time to come up.
+
+## License
+
+Plugin code — MIT (see `LICENSE`). Third-party components are listed in `THIRD-PARTY-NOTICES.md`.
