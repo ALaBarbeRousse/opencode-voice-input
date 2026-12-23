@@ -1,0 +1,909 @@
+// Голосовой ввод для OpenCode Desktop (Rune) без Handy.
+//
+// Push-to-talk: удерживаем левый Ctrl + правый Ctrl >= 0.3 c, говорим,
+// отпускаем любой из них — текст распознаётся, вставляется в композер и отправляется.
+// Короткие ответы ассистента (одно предложение) озвучиваются piper.
+//
+// Распознавание:
+//   GigaAM v4 E2E-RNN-T Q8_0 (ru+en, очень быстрый) — основной,
+//   Parakeet TDT 0.6B v3 Q8_0 — для английского/прочих языков и как fallback.
+const plugin = require("@opencode/plugin")
+
+const PYTHON = "/usr/bin/python3"
+const PTT_HOLD_DELAY = "0.3"
+const TTS_MAX_CHARS = 220
+const KEEP_RECORDINGS = 10
+
+module.exports = plugin.defineWindow((ctx) => {
+  const Audio = ctx.GetService("Audio")
+  const Process = ctx.GetService("Process")
+  const Composer = ctx.GetService("Composer")
+  const Toast = ctx.GetService("Toast")
+  const App = ctx.GetService("App")
+  const Console = ctx.GetService("Console")
+  const Commands = ctx.GetService("Commands")
+  const Server = ctx.GetService("Server")
+  const Sessions = ctx.GetService("Sessions")
+  const Store = ctx.GetService("Store")
+
+  // Пути: по умолчанию ~/.local/share/voice-input и папка плагина в
+  // ~/.config/opencode/plugins/voice-input; можно переопределить через options.
+  const HOME = (() => {
+    const o = ctx.options || {}
+    if (o.home) return String(o.home)
+    try {
+      const d = App.PluginDataDir() || ""
+      const i = d.indexOf("/.local/share/")
+      if (i > 0) return d.slice(0, i)
+    } catch {}
+    return "/home/roux"
+  })()
+  const opt = ctx.options || {}
+  const ROOT = opt.rootDir ? String(opt.rootDir) : `${HOME}/.local/share/voice-input`
+  const ASSETS = opt.assetsDir ? String(opt.assetsDir) : `${HOME}/.config/opencode/plugins/voice-input/assets`
+  const CLI = `${ROOT}/bin/transcribe-cli`
+  const LISTENER = `${ROOT}/bin/ptt-listener.py`
+  const RECORDER = `${ROOT}/bin/voice-recorder.py`
+  const MODEL_DEFS = {
+    gigaam: {
+      label: "GigaAM v4",
+      path: `${ROOT}/models/gigaam-v4-e2e-rnnt-Q8_0.gguf`,
+      url: "https://huggingface.co/handy-computer/gigaam-v4-e2e-rnnt-gguf/resolve/442d9ac7b0e71f6db48ad8021600a51bf48509c8/gigaam-v4-e2e-rnnt-Q8_0.gguf",
+      sha: "debd6179b9948beba5c60c0944285e577f732610dd50dee1233884e4b46e3e29",
+      size: 255076352,
+    },
+    parakeet: {
+      label: "Parakeet TDT 0.6B v3",
+      path: `${ROOT}/models/parakeet-tdt-0.6b-v3-Q8_0.gguf`,
+      url: "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/85ac09ea12fc4b1112fa76810059364bc6adc9de/parakeet-tdt-0.6b-v3-Q8_0.gguf",
+      sha: "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7",
+      size: 739508576,
+    },
+  }
+  const PIPER_SAY = opt.piperSay || `${HOME}/.local/bin/piper-say`
+  const PIPER_VOICE = opt.piperVoice || `${HOME}/.local/share/piper/voices/ru_RU-irina-medium.onnx`
+
+  // idle | arming (клавиши нажаты, ждём подтверждения удержания) |
+  // recording | transcribing | finishing
+  let mode = "idle"
+  let armToken = 0
+  let forceMulti = false
+  let windowFocused = true
+  let disposed = false
+  let speechProc = null
+  let lastSpokenID = ""
+  let lastReplyText = ""
+  let recToast = null
+  let announced = false
+  let captureReady = false
+  let routeReady = false
+  let finishingMulti = false
+  let recProc = null
+  let recBuf = ""
+  const recDir = `${App.PluginDataDir()}/recordings`
+  const modelPaths = { gigaam: null, parakeet: null }
+  let modelsDownloading = false
+  let dots = 1
+  let animRunning = false
+  const uiState = Store.Memory("ui", { mode: "idle", dots: 1 })
+  const changed = ctx.CreateSignal()
+
+  function setMode(m) {
+    mode = m
+    dots = 1
+    try {
+      uiState.Set({ mode: m, dots })
+    } catch {}
+    try {
+      changed.Fire()
+    } catch {}
+    if (m === "recording" || m === "transcribing") startAnim()
+  }
+
+  function startAnim() {
+    if (animRunning) return
+    animRunning = true
+    const step = () => {
+      if (disposed || (mode !== "recording" && mode !== "transcribing")) {
+        animRunning = false
+        return
+      }
+      dots = (dots % 3) + 1
+      try {
+        uiState.Set({ mode, dots })
+      } catch {}
+      try {
+        changed.Fire()
+      } catch {}
+      task.delay(0.32, step)
+    }
+    task.delay(0.32, step)
+  }
+
+  function hideRecToast() {
+    try {
+      if (recToast) {
+        recToast.Dismiss()
+        recToast = null
+      }
+    } catch {}
+  }
+
+  function showRecToast(description) {
+    try {
+      hideRecToast()
+      recToast = Toast.Show({
+        title: "● Запись…",
+        description,
+        duration: 30,
+      })
+    } catch {}
+  }
+
+  async function fileReady(path) {
+    try {
+      const r = await Process.RunAsync({ program: "/usr/bin/test", args: ["-s", path], timeout: 5 })
+      return r.ok
+    } catch {
+      return false
+    }
+  }
+
+  async function ensureBaseAssets() {
+    const items = [
+      [`${ROOT}/bin/transcribe-cli`, `${ASSETS}/bin/transcribe-cli`, true],
+      [`${ROOT}/bin/ptt-listener.py`, `${ASSETS}/bin/ptt-listener.py`, false],
+      [`${ROOT}/bin/voice-recorder.py`, `${ASSETS}/bin/voice-recorder.py`, false],
+      [`${ROOT}/sounds/start.wav`, `${ASSETS}/sounds/start.wav`, false],
+      [`${ROOT}/sounds/stop.wav`, `${ASSETS}/sounds/stop.wav`, false],
+    ]
+    for (const [dest, src, executable] of items) {
+      if (await fileReady(dest)) continue
+      try {
+        await Process.RunAsync({ program: "/usr/bin/install", args: ["-D", ...(executable ? ["-m", "755"] : []), src, dest], timeout: 15 })
+      } catch (e) {
+        log("asset install failed:", dest, String(e && e.message ? e.message : e))
+      }
+    }
+  }
+
+  async function downloadModel(key) {
+    const d = MODEL_DEFS[key]
+    if (await fileReady(d.path)) {
+      modelPaths[key] = d.path
+      return
+    }
+    modelsDownloading = true
+    const part = `${d.path}.part`
+    let toast = null
+    try {
+      await Process.RunAsync({ program: "/usr/bin/mkdir", args: ["-p", `${ROOT}/models`], timeout: 5 })
+      try {
+        toast = Toast.Show({
+          title: `Загрузка модели ${d.label}…`,
+          description: "0%",
+          persistent: true,
+        })
+      } catch {}
+      const proc = Process.Spawn({
+        program: "/usr/bin/curl",
+        args: ["-L", "--fail", "--retry", "3", "-C", "-", "-o", part, d.url],
+      })
+      let lastPct = -1
+      while (proc.Running()) {
+        await task.wait(0.8)
+        try {
+          const st = await Process.RunAsync({ program: "/usr/bin/stat", args: ["-c", "%s", part], timeout: 5 })
+          const bytes = parseInt((st.stdout || "0").trim(), 10) || 0
+          const pct = Math.min(100, Math.round((bytes / d.size) * 100))
+          if (pct !== lastPct) {
+            lastPct = pct
+            try {
+              if (toast) {
+                toast.Update({
+                  title: `Загрузка модели ${d.label}…`,
+                  description: `${pct}% (${(bytes / 1048576).toFixed(0)} / ${(d.size / 1048576).toFixed(0)} МБ)`,
+                  persistent: true,
+                })
+              }
+            } catch {}
+          }
+        } catch {}
+      }
+      const exit = await proc.WaitAsync()
+      if (!exit || exit.code !== 0) throw new Error(`curl exited ${exit ? exit.code : "?"}`)
+      const sum = await Process.RunAsync({ program: "/usr/bin/sha256sum", args: [part], timeout: 30 })
+      const got = ((sum.stdout || "").trim().split(/\s+/)[0] || "").toLowerCase()
+      if (got !== d.sha) throw new Error("sha256 mismatch")
+      const mv = await Process.RunAsync({ program: "/bin/mv", args: ["-f", part, d.path], timeout: 10 })
+      if (!mv.ok) throw new Error("mv failed")
+      modelPaths[key] = d.path
+      try {
+        if (toast) toast.Dismiss()
+      } catch {}
+      try {
+        Toast.Success("Модель загружена", d.label)
+      } catch {}
+      log("model downloaded:", key)
+    } catch (e) {
+      try {
+        if (toast) toast.Dismiss()
+      } catch {}
+      try {
+        await Process.RunAsync({ program: "/bin/rm", args: ["-f", part], timeout: 5 })
+      } catch {}
+      log("model download failed:", key, String(e && e.message ? e.message : e))
+      try {
+        Toast.Error("Не удалось загрузить модель", `${d.label}: ${String(e && e.message ? e.message : e)}`)
+      } catch {}
+    }
+  }
+
+  async function ensureModels() {
+    for (const key of ["gigaam", "parakeet"]) {
+      try {
+        await downloadModel(key)
+      } catch (e) {
+        log("ensureModels error:", String(e && e.message ? e.message : e))
+      }
+    }
+    modelsDownloading = false
+    log("models ready:", JSON.stringify(Object.keys(modelPaths).filter((k) => !!modelPaths[k])))
+  }
+
+  function playCue(name) {
+    try {
+      void (async () => {
+        let info = { ts: new Date().toISOString(), name }
+        try {
+          const r = await Process.RunAsync({
+            program: "/usr/bin/paplay",
+            args: ["--volume=65536", `${ROOT}/sounds/${name}.wav`],
+            timeout: 5,
+          })
+          info.ok = r.ok
+          info.code = r.code
+          info.err = (r.stderr || "").slice(0, 200)
+          info.error = r.error
+        } catch (e) {
+          info.error = String(e && e.message ? e.message : e)
+        }
+        try {
+          await App.WriteDataFileAsync(`last-cue-${name}.json`, JSON.stringify(info, null, 2))
+          await App.WriteDataFileAsync("last-cue.json", JSON.stringify(info, null, 2))
+        } catch {}
+      })()
+    } catch {}
+  }
+
+  function announceRecording() {
+    if (announced || mode !== "recording" || !captureReady || !routeReady) return
+    announced = true
+    // Событие route-ready приходит в момент смены профиля карты; сам SCO-линк
+    // Bluetooth (HFP) поднимается ещё ~0.4-0.5 c, и звук, отданный раньше,
+    // гарнитура не проигрывает. Даём линку дозреть.
+    task.delay(0.45, () => playCue("start"))
+    showRecToast("Отпустите любой из двух Ctrl — текст отправится")
+  }
+
+  function log(...args) {
+    try {
+      Console.Log("[voice-input]", ...args)
+    } catch {}
+  }
+
+  function toastError(description) {
+    try {
+      Toast.Error("Голосовой ввод", description)
+    } catch {}
+  }
+
+  // ---------- Речь ассистента (TTS) ----------
+
+  function stopSpeech() {
+    try {
+      if (speechProc && speechProc.Running()) speechProc.Kill()
+    } catch {}
+    speechProc = null
+  }
+
+  function speak(text) {
+    stopSpeech()
+    try {
+      speechProc = Process.Spawn({
+        program: PIPER_SAY,
+        args: [text],
+        env: { PIPER_MODEL: PIPER_VOICE, PIPER_SPEED: "0.9" },
+      })
+    } catch (e) {
+      log("speak failed:", String(e && e.message ? e.message : e))
+    }
+  }
+
+  function toSpeakable(raw) {
+    if (!raw) return ""
+    let t = String(raw).trim()
+    if (!t) return ""
+    // Код, таблицы и длинные перечисления не читаем
+    if (t.includes("```")) return ""
+    t = t
+      .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+      .replace(/https?:\/\/\S+/g, "")
+      .replace(/`([^`]*)`/g, "$1")
+      .replace(/[*_~#>|]+/g, " ")
+      .replace(/^\s*[-•]\s+/gm, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+    if (!t) return ""
+    if (t.length > TTS_MAX_CHARS) return ""
+    const sentences = t.split(/(?<=[.!?…])\s+/).filter((s) => s.trim().length > 0)
+    if (sentences.length > 1) return ""
+    return t
+  }
+
+  function sessionIDFromEvent(ev) {
+    const d = ev && ev.data
+    if (!d || typeof d !== "object") return undefined
+    if (typeof d.sessionID === "string") return d.sessionID
+    if (typeof d.sessionId === "string") return d.sessionId
+    const p = d.properties
+    if (p && typeof p === "object") {
+      if (typeof p.sessionID === "string") return p.sessionID
+      if (typeof p.sessionId === "string") return p.sessionId
+    }
+    return undefined
+  }
+
+  async function maybeSpeak(ev) {
+    const sessionID = sessionIDFromEvent(ev)
+    if (!sessionID) return
+    const routed = Sessions.Routed()
+    if (!routed || routed.id !== sessionID) return
+
+    const res = await Server.RequestAsync(
+      "GET",
+      `/api/session/${Server.EncodeUri(sessionID)}/message`,
+    )
+    if (!res || !res.ok || !res.json) return
+    const payload = res.json
+    const list = payload && Array.isArray(payload.data)
+      ? payload.data
+      : Array.isArray(payload)
+        ? payload
+        : []
+    const assistants = list
+      .filter((m) => m && m.type === "assistant")
+      .sort((a, b) => ((b.time && b.time.created) || 0) - ((a.time && a.time.created) || 0))
+
+    let msg = null
+    let text = ""
+    for (const m of assistants) {
+      const parts = Array.isArray(m.content) ? m.content : []
+      const t = parts
+        .filter((p) => p && p.type === "text" && typeof p.text === "string")
+        .map((p) => p.text)
+        .join("\n\n")
+        .trim()
+      if (t) {
+        msg = m
+        text = t
+        break
+      }
+    }
+    if (!msg || !text) return
+    if (msg.id && msg.id === lastSpokenID) return
+    lastSpokenID = msg.id || String(Date.now())
+    lastReplyText = text
+
+    const speakable = toSpeakable(text)
+    if (speakable) {
+      log("speak:", speakable)
+      speak(speakable)
+    }
+  }
+
+  Server.OnEvent("session.execution.succeeded", { allServers: false }).Connect((ev) => {
+    void maybeSpeak(ev).catch((e) => log("tts error:", String(e && e.message ? e.message : e)))
+  })
+  Composer.Submitted.Connect(() => stopSpeech())
+
+  // ---------- Распознавание ----------
+
+  function counts(text) {
+    const cyr = (text.match(/[\u0400-\u04FF]/g) || []).length
+    const lat = (text.match(/[A-Za-z]/g) || []).length
+    return { cyr, lat }
+  }
+
+  async function transcribe(wavPath, model, lang, tag) {
+    const outName = `voice-out-${Date.now()}-${tag || "x"}.txt`
+    const outPath = `${App.TempDir()}/${outName}`
+    const args = ["-q", "-m", model, "-o", outPath]
+    if (lang) args.push("-l", lang)
+    args.push(wavPath)
+    const started = Date.now()
+    const res = await Process.RunAsync({ program: CLI, args, timeout: 120 })
+    const ms = Date.now() - started
+    if (!res.ok) {
+      const detail = res.error || res.timedOut
+        ? (res.error || "timeout")
+        : ((res.stderr || "").slice(-400) || `exit ${res.code}`)
+      throw new Error(`transcribe-cli: ${detail}`)
+    }
+    const text = await App.ReadDataFileAsync(outName, { temp: true })
+    await App.DeleteDataFileAsync(outName, { temp: true }).catch(() => {})
+    const clean = (text || "")
+      .replace(/^text:\s*/i, "")
+      .replace(/\(empty\)/gi, "")
+      .trim()
+    return { text: clean, ms }
+  }
+
+  async function writeDebug(obj) {
+    try {
+      await App.WriteDataFileAsync("last-run.json", JSON.stringify(obj, null, 2))
+    } catch {}
+  }
+
+  async function recognizeAuto(wavPath, debug) {
+    if (!modelPaths.gigaam && !modelPaths.parakeet) {
+      throw new Error(modelsDownloading ? "Модели ещё загружаются, подождите" : "Нет моделей распознавания")
+    }
+    if (!modelPaths.gigaam) {
+      const paraOnly = await transcribe(wavPath, modelPaths.parakeet, undefined, "p")
+      debug.parakeet = paraOnly.text
+      debug.ms.parakeet = paraOnly.ms
+      debug.chosen = "parakeet"
+      return paraOnly.text
+    }
+    const giga = await transcribe(wavPath, modelPaths.gigaam, "ru", "g")
+    debug.gigaam = giga.text
+    debug.ms.gigaam = giga.ms
+    const c = counts(giga.text)
+    if (giga.text && c.cyr > c.lat) {
+      debug.chosen = "gigaam"
+      return giga.text
+    }
+
+    if (!modelPaths.parakeet) {
+      debug.chosen = "gigaam"
+      return giga.text
+    }
+    try {
+      const para = await transcribe(wavPath, modelPaths.parakeet, undefined, "p")
+      debug.parakeet = para.text
+      debug.ms.parakeet = para.ms
+      if (para.text) {
+        debug.chosen = "parakeet"
+        return para.text
+      }
+    } catch (e) {
+      log("parakeet failed, using gigaam:", String(e && e.message ? e.message : e))
+      debug.parakeet_error = String(e && e.message ? e.message : e)
+    }
+    debug.chosen = "gigaam"
+    return giga.text
+  }
+
+  // ---------- Запись и отправка ----------
+
+  async function pruneRecordings() {
+    try {
+      const entries = await App.ListDataDirAsync("recordings")
+      if (!entries) return
+      const files = entries
+        .filter((e) => !e.isDir)
+        .sort((a, b) => (b.modified || 0) - (a.modified || 0))
+      for (const e of files.slice(KEEP_RECORDINGS)) {
+        await App.DeleteDataFileAsync(`recordings/${e.name}`).catch(() => {})
+      }
+    } catch {}
+  }
+
+  function sendRec(cmd) {
+    try {
+      if (recProc && recProc.Write) {
+        recProc.Write(cmd + "\n")
+        return true
+      }
+    } catch {}
+    return false
+  }
+
+  function resetCaptureFlags() {
+    announced = false
+    captureReady = false
+    routeReady = false
+    finishingMulti = false
+  }
+
+  function cancelCapture() {
+    armToken++
+    resetCaptureFlags()
+    hideRecToast()
+    if (mode === "arming" || mode === "recording") sendRec("cancel")
+    setMode("idle")
+  }
+
+  async function onSaved(path) {
+    if (mode !== "finishing" && mode !== "transcribing") {
+      log("unexpected saved event while mode =", mode, path)
+      return
+    }
+    setMode("transcribing")
+    const multi = finishingMulti
+    try {
+      if (!(await fileReady(path))) throw new Error("Запись не сохранилась")
+      const ts = Date.now()
+      const debug = {
+        ts: new Date(ts).toISOString(),
+        mode: multi ? "parakeet" : "auto",
+        wav: path.split("/").pop(),
+        chosen: null,
+        gigaam: null,
+        parakeet: null,
+        ms: {},
+      }
+
+      let text = ""
+      if (multi) {
+        try {
+          if (!modelPaths.parakeet) throw new Error(modelsDownloading ? "Модель Parakeet ещё загружается" : "Нет модели Parakeet")
+          const p = await transcribe(path, modelPaths.parakeet, undefined, "p")
+          debug.parakeet = p.text
+          debug.ms.parakeet = p.ms
+          debug.chosen = "parakeet"
+          text = p.text
+        } catch (e) {
+          debug.parakeet_error = String(e && e.message ? e.message : e)
+        }
+      } else {
+        text = await recognizeAuto(path, debug)
+      }
+      await writeDebug(debug)
+
+      if (!Composer.Active()) {
+        toastError("Нет активного поля ввода (откройте сессию или черновик)")
+        return
+      }
+      if (text) {
+        log("insert+submit:", text)
+        Composer.InsertText(text)
+        Composer.Focus()
+        await task.wait(0.12)
+        let after = ""
+        try {
+          after = Composer.Text() || ""
+        } catch {}
+        try {
+          const r = await Process.RunAsync({
+            program: "/usr/bin/ydotool",
+            args: ["key", "28:1", "28:0"],
+            timeout: 5,
+          })
+          await task.wait(0.2)
+          try {
+            after = Composer.Text() || ""
+          } catch {}
+          try {
+            await App.WriteDataFileAsync(
+              "last-send.json",
+              JSON.stringify(
+                {
+                  ts: new Date().toISOString(),
+                  textLen: text.length,
+                  send: { ok: r.ok, code: r.code, stderr: (r.stderr || "").slice(0, 200), error: r.error },
+                  afterLen: after.length,
+                  after: after.slice(0, 200),
+                },
+                null,
+                2,
+              ),
+            )
+          } catch {}
+        } catch (e) {
+          log("ydotool send failed:", String(e && e.message ? e.message : e))
+        }
+        if (after.trim().length > 0) {
+          log("not submitted; left in composer")
+          Toast.Info("Голосовой ввод", "Текст вставлен — нажмите Enter")
+        }
+      } else {
+        Toast.Info("Голосовой ввод", "Ничего не распознано")
+      }
+    } catch (e) {
+      log("error:", String(e && e.message ? e.message : e))
+      toastError(String(e && e.message ? e.message : e))
+    } finally {
+      resetCaptureFlags()
+      setMode("idle")
+      void pruneRecordings()
+    }
+  }
+
+  function handleRecorderLine(raw) {
+    const line = raw.trim()
+    if (!line) return
+    if (line.startsWith("device ")) {
+      log("recorder:", line)
+      return
+    }
+    if (line === "ready") {
+      captureReady = true
+      if (mode === "recording") announceRecording()
+      return
+    }
+    if (line === "route-ready") {
+      routeReady = true
+      if (mode === "recording") announceRecording()
+      return
+    }
+    if (line.startsWith("warning ")) {
+      log("recorder:", line)
+      return
+    }
+    if (line.startsWith("saved ")) {
+      const path = line.slice(6).trim()
+      void onSaved(path)
+      return
+    }
+    if (line === "cancelled") {
+      return
+    }
+    if (line.startsWith("error")) {
+      log("recorder error:", line)
+      if (mode === "arming" || mode === "recording" || mode === "finishing") {
+        hideRecToast()
+        resetCaptureFlags()
+        setMode("idle")
+        toastError("Запись не удалась: " + line.replace(/^error[- ]?/, "").slice(0, 140))
+      }
+    }
+  }
+
+  function startRecorder() {
+    if (disposed) return
+    try {
+      recProc = Process.Spawn({
+        program: PYTHON,
+        args: ["-u", RECORDER, recDir],
+        env: { VOICE_MIC_MATCH: "" },
+        keepStdin: true,
+      })
+      recBuf = ""
+      recProc.Output.Connect((stream, text) => {
+        if (stream !== "stdout") {
+          if (stream === "stderr" && text) log("recorder stderr:", text.trim().slice(0, 300))
+          return
+        }
+        recBuf += text
+        let idx
+        while ((idx = recBuf.indexOf("\n")) >= 0) {
+          const line = recBuf.slice(0, idx)
+          recBuf = recBuf.slice(idx + 1)
+          handleRecorderLine(line)
+        }
+      })
+      recProc.Exited.Connect((exit) => {
+        if (disposed) return
+        log("recorder exited:", JSON.stringify(exit))
+        recProc = null
+        task.delay(2, () => startRecorder())
+      })
+      log("recorder started")
+    } catch (e) {
+      log("recorder start failed:", String(e && e.message ? e.message : e))
+    }
+  }
+
+  // --- Push-to-talk (события evdev-листенера) ---
+
+  async function onPttDown() {
+    if (mode !== "idle") return
+    if (!windowFocused || !Composer.Active()) return
+    if (!recProc) {
+      toastError("Рекордер не запущен")
+      return
+    }
+    stopSpeech()
+    armToken++
+    resetCaptureFlags()
+    forceMulti = false
+    setMode("arming")
+    if (!sendRec("start")) {
+      setMode("idle")
+      toastError("Рекордер недоступен")
+    }
+  }
+
+  function onPttStart() {
+    if (mode === "arming") {
+      setMode("recording")
+      announceRecording()
+    }
+  }
+
+  async function onPttStop() {
+    if (mode === "arming") {
+      cancelCapture()
+      return
+    }
+    if (mode !== "recording") return
+    playCue("stop")
+    hideRecToast()
+    finishingMulti = forceMulti
+    setMode("finishing")
+    sendRec("stop")
+  }
+
+  function onPttCancel() {
+    if (mode === "arming" || mode === "recording") cancelCapture()
+  }
+
+  // --- Клик по плашке: старт/стоп (тоже с отправкой) ---
+
+  async function toggleByClick(multi) {
+    if (mode === "arming" || mode === "recording") {
+      if (mode === "recording") {
+        playCue("stop")
+        hideRecToast()
+        finishingMulti = forceMulti
+        setMode("finishing")
+        sendRec("stop")
+      } else {
+        cancelCapture()
+      }
+      return
+    }
+    if (mode !== "idle") return
+    if (!Composer.Active()) {
+      toastError("Откройте сессию или черновик")
+      return
+    }
+    if (!recProc) {
+      toastError("Рекордер не запущен")
+      return
+    }
+    stopSpeech()
+    armToken++
+    resetCaptureFlags()
+    forceMulti = !!multi
+    setMode("recording")
+    if (!sendRec("start")) {
+      setMode("idle")
+      toastError("Рекордер недоступен")
+    }
+  }
+
+  // ---------- UI ----------
+
+  ctx.AddComposerPill({
+    id: "mic",
+    order: 50,
+    show: () => {
+      let m = mode
+      let d = dots
+      try {
+        const st = uiState.Get()
+        if (st && st.mode) m = st.mode
+        if (st && st.dots) d = st.dots
+      } catch {}
+      changed.Version()
+      const ell = ".".repeat(Math.max(1, Math.min(3, d)))
+      if (m === "recording") {
+        return {
+          label: `🎤 запись${ell}`,
+          tone: "danger",
+          title: "Идёт запись (левый Ctrl + правый Ctrl); отпустите клавишу или нажмите",
+        }
+      }
+      if (m === "transcribing" || m === "finishing") {
+        return { label: `🎤 распознавание${ell}`, tone: "accent", title: "Распознавание текста" }
+      }
+      return { label: "🎤 Голос", title: "Удерживайте левый Ctrl и правый Ctrl и говорите; отпустите — отправится" }
+    },
+    run: () => {
+      void toggleByClick(false)
+    },
+  })
+
+  ctx.AddCommand({
+    id: "toggle",
+    title: "Голосовой ввод: начать / остановить",
+    description: "Push-to-talk: левый Ctrl + правый Ctrl (удерживать), GigaAM v4 + Parakeet",
+    keywords: "voice dictation microphone микрофон диктовка голос",
+    group: "Голосовой ввод",
+    run: async () => {
+      await toggleByClick(false)
+    },
+  })
+
+  ctx.AddCommand({
+    id: "toggle-multi",
+    title: "Голосовой ввод: Parakeet (мультиязычный)",
+    description: "Запись с распознаванием Parakeet TDT 0.6B v3 (любой язык)",
+    keywords: "voice dictation microphone parakeet мультиязычный",
+    group: "Голосовой ввод",
+    run: async () => {
+      await toggleByClick(true)
+    },
+  })
+
+  // ---------- Жизненный цикл ----------
+
+  ctx.FocusChanged.Connect((focused) => {
+    windowFocused = !!focused
+    if (!windowFocused && (mode === "arming" || mode === "recording")) cancelCapture()
+  })
+
+  let ptt = null
+  let pttBuf = ""
+
+  function handlePttLine(line) {
+    if (!line) return
+    if (line === "down") void onPttDown()
+    else if (line === "start") onPttStart()
+    else if (line === "stop") void onPttStop()
+    else if (line === "cancel") onPttCancel()
+  }
+
+  function startListener() {
+    if (disposed) return
+    try {
+      ptt = Process.Spawn({
+        program: PYTHON,
+        args: ["-u", LISTENER],
+        env: { PTT_HOLD_DELAY },
+      })
+      pttBuf = ""
+      ptt.Output.Connect((stream, text) => {
+        if (stream !== "stdout") {
+          if (stream === "stderr" && text) log("ptt stderr:", text.trim().slice(0, 300))
+          return
+        }
+        pttBuf += text
+        let idx
+        while ((idx = pttBuf.indexOf("\n")) >= 0) {
+          const line = pttBuf.slice(0, idx).trim()
+          pttBuf = pttBuf.slice(idx + 1)
+          handlePttLine(line)
+        }
+      })
+      ptt.Exited.Connect((exit) => {
+        if (disposed) return
+        log("ptt listener exited:", JSON.stringify(exit))
+        ptt = null
+        task.delay(2, () => startListener())
+      })
+      log("ptt listener started")
+    } catch (e) {
+      log("ptt listener start failed:", String(e && e.message ? e.message : e))
+    }
+  }
+
+  void (async () => {
+    try {
+      await ensureBaseAssets()
+    } catch (e) {
+      log("ensureBaseAssets error:", String(e && e.message ? e.message : e))
+    }
+    if (!disposed) {
+      startListener()
+      startRecorder()
+    }
+    try {
+      await ensureModels()
+    } catch (e) {
+      log("ensureModels error:", String(e && e.message ? e.message : e))
+    }
+  })()
+  log(`loaded: contract=${ctx.contract}`)
+
+  return () => {
+    disposed = true
+    hideRecToast()
+    sendRec("quit")
+    stopSpeech()
+  }
+})
