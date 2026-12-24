@@ -2,10 +2,15 @@
 """Микрофонный рекордер для voice-input плагина (PyAudio -> WAV 16 кГц моно).
 
 Управление — строками в stdin:
-  start   — начать запись (callback-режим PyAudio), по первому чанку печатает "ready"
+  start   — начать запись в фоне (callback-режим PyAudio), по первому чанку "ready"
   stop    — остановить, сохранить WAV в out_dir, напечатать "saved <path>"
   cancel  — остановить и выбросить запись, напечатать "cancelled"
   quit    — выйти
+
+Все блокирующие операции PortAudio (open/start/stop/close) выполняются в
+фоновых потоках, поэтому главный цикл никогда не зависает: stop/cancel всегда
+отвечают сразу, а если закрытие потока зависло — процесс сам перезапустится
+(его поднимет плагин).
 
 Также печатает "route-ready", когда PipeWire переключил гарнитуру в профиль
 с микрофоном (событие pactl subscribe; если профиль уже headset — сразу).
@@ -26,6 +31,7 @@ import pyaudio
 RATE = 16000
 CHANNELS = 1
 CHUNK = 1024
+CLOSE_TIMEOUT = 1.5
 
 out_dir = sys.argv[1] if len(sys.argv) > 1 else "/tmp"
 os.makedirs(out_dir, exist_ok=True)
@@ -71,11 +77,9 @@ class Session:
         self.ready = False
         self.stream = None
         self.route_thread_started = False
+        self.open_done = threading.Event()
 
-    # --- фоновое ожидание смены профиля гарнитуры ---
     def watch_route(self):
-        """Дождаться, пока PipeWire переключит гарнитуру в режим с микрофоном,
-        и послать "route-ready"."""
         try:
             env = dict(os.environ, LC_ALL="C")
             cur = subprocess.run(
@@ -96,6 +100,7 @@ class Session:
             sub = subprocess.Popen(
                 ["pactl", "subscribe"],
                 stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 text=True,
                 bufsize=1,
                 env=env,
@@ -121,7 +126,6 @@ class Session:
             emit("warning route-watch " + str(e).replace("\n", " "))
         emit("route-ready")
 
-    # --- PortAudio callback (не блокируется, поэтому stop/cancel не зависают) ---
     def _cb(self, in_data, frame_count, time_info, status):
         if self.stop_ev.is_set():
             return (None, pyaudio.paComplete)
@@ -136,9 +140,9 @@ class Session:
                     threading.Thread(target=self.watch_route, daemon=True).start()
         return (None, pyaudio.paContinue)
 
-    def start(self):
+    def _open_worker(self):
         try:
-            self.stream = pa.open(
+            st = pa.open(
                 format=pyaudio.paInt16,
                 channels=CHANNELS,
                 rate=RATE,
@@ -147,31 +151,71 @@ class Session:
                 frames_per_buffer=CHUNK,
                 stream_callback=self._cb,
             )
-            self.stream.start_stream()
+            self.stream = st
+            st.start_stream()
+            self.open_done.set()
+            if self.stop_ev.is_set():
+                # stop/cancel пришёл, пока открывался поток
+                self._close_async(st)
         except Exception as e:
             self.error = str(e)
-            emit("error " + str(e).replace("\n", " "))
+            self.open_done.set()
+            if not self.stop_ev.is_set():
+                emit("error " + str(e).replace("\n", " "))
+
+    def start(self):
+        threading.Thread(target=self._open_worker, daemon=True).start()
+
+    @staticmethod
+    def _close_async(stream):
+        closed = threading.Event()
+
+        def closer():
+            try:
+                stream.stop_stream()
+            except Exception:
+                pass
+            try:
+                stream.close()
+            except Exception:
+                pass
+            closed.set()
+
+        threading.Thread(target=closer, daemon=True).start()
+
+        def reap():
+            if not closed.wait(timeout=CLOSE_TIMEOUT):
+                emit("warning close-timeout restarting")
+                os._exit(1)
+
+        threading.Thread(target=reap, daemon=True).start()
 
     def stop(self, cancel=False):
         self.cancel = cancel
         self.stop_ev.set()
         stream = self.stream
         self.stream = None
-        if stream is not None:
-            try:
-                stream.stop_stream()
-            except Exception as e:
-                if not self.error:
-                    self.error = str(e)
-            try:
-                stream.close()
-            except Exception:
-                pass
+        # Отвечаем плагину сразу, не дожидаясь закрытия PortAudio
         if cancel:
             emit("cancelled")
+            if stream is not None:
+                self._close_async(stream)
             return
+        if not self.open_done.is_set() and not self.ready:
+            # Поток ещё не успел открыться — подождём немного в фоне,
+            # но не блокируем главный цикл навсегда.
+            self.open_done.wait(timeout=0.5)
+            stream = self.stream
+            self.stream = None
         if self.error:
             emit("error-saved " + self.error.replace("\n", " "))
+            if stream is not None:
+                self._close_async(stream)
+            return
+        if not self.ready:
+            emit("error microphone-not-ready")
+            if stream is not None:
+                self._close_async(stream)
             return
         try:
             with self.lock:
@@ -185,6 +229,8 @@ class Session:
             emit("saved " + path)
         except Exception as e:
             emit("error " + str(e).replace("\n", " "))
+        if stream is not None:
+            self._close_async(stream)
 
 
 session = None

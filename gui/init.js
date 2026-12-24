@@ -94,6 +94,7 @@ module.exports = plugin.defineWindow((ctx) => {
       recordFailed: "Запись не удалась: {0}",
       recorderNotStarted: "Рекордер не запущен",
       recorderUnavailable: "Рекордер недоступен",
+      micNotResponding: "Микрофон не отвечает — перезапускаю рекордер",
       openSession: "Откройте сессию или черновик",
       pillRecording: "🎤 запись{0}",
       pillTranscribing: "🎤 распознавание{0}",
@@ -129,6 +130,7 @@ module.exports = plugin.defineWindow((ctx) => {
       recordFailed: "Recording failed: {0}",
       recorderNotStarted: "Recorder is not running",
       recorderUnavailable: "Recorder unavailable",
+      micNotResponding: "Microphone is not responding — restarting recorder",
       openSession: "Open a session or draft",
       pillRecording: "🎤 recording{0}",
       pillTranscribing: "🎤 recognizing{0}",
@@ -272,11 +274,11 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function ensureBaseAssets() {
-    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.4.0/gui/assets"
+    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.5.0/gui/assets"
     const items = [
       { dest: `${ROOT}/bin/transcribe-cli`, src: `${ASSETS}/bin/transcribe-cli`, url: `${RAW}/bin/transcribe-cli`, sha: "9abe5a2eb1ef63612c407194345183527677bba6f69bf2274db9e47c49751076", mode: "755" },
       { dest: `${ROOT}/bin/ptt-listener.py`, src: `${ASSETS}/bin/ptt-listener.py`, url: `${RAW}/bin/ptt-listener.py`, sha: "c9814cad81f91870cd361fa837650ced27f27798c0ccb36fe56e3bf394df08ca", mode: "644" },
-      { dest: `${ROOT}/bin/voice-recorder.py`, src: `${ASSETS}/bin/voice-recorder.py`, url: `${RAW}/bin/voice-recorder.py`, sha: "06b8f6912ce43129b27bc5f5db3421a75562903c2b50d1555c69e2dfc249f050", mode: "644" },
+      { dest: `${ROOT}/bin/voice-recorder.py`, src: `${ASSETS}/bin/voice-recorder.py`, url: `${RAW}/bin/voice-recorder.py`, sha: "c8410c88dd5e324449b9ab95f820297b9bd086339ffd4bf3ab4b96a93dc24925", mode: "644" },
       { dest: `${ROOT}/sounds/start.wav`, src: `${ASSETS}/sounds/start.wav`, url: `${RAW}/sounds/start.wav`, sha: "f36048517cbb40f172f17469c9d1482c4b83be44944a41938d82ba204e4c446a", mode: "644" },
       { dest: `${ROOT}/sounds/stop.wav`, src: `${ASSETS}/sounds/stop.wav`, url: `${RAW}/sounds/stop.wav`, sha: "c7bd15f61f273a24eb0501e724342704248ee3dbd70149fc0ad21d8a34276f87", mode: "644" },
     ]
@@ -912,7 +914,20 @@ module.exports = plugin.defineWindow((ctx) => {
     if (!sendRec("start")) {
       setMode("idle")
       toastError(T("recorderUnavailable"))
+      return
     }
+    const tok = armToken
+    task.delay(4, () => {
+      if (disposed || armToken !== tok) return
+      if (mode === "arming" || (mode === "recording" && !announced)) {
+        logEvent("start-watchdog-fire", { mode, announced, cap: captureReady, route: routeReady })
+        toastError(T("micNotResponding"))
+        cancelCapture()
+        try {
+          if (recProc && recProc.Running()) recProc.Kill()
+        } catch {}
+      }
+    })
   }
 
   function onPttStart() {
