@@ -177,7 +177,39 @@ module.exports = plugin.defineWindow((ctx) => {
   const uiState = Store.Memory("ui", { mode: "idle", dots: 1 })
   const changed = ctx.CreateSignal()
 
+  // Диагностический журнал событий плагина (пишется в plugin-data/voice-input/debug-log.json).
+  let debugBuf = []
+  let debugSeq = 0
+  let debugFlushScheduled = false
+
+  function logEvent(kind, extra) {
+    try {
+      const rec = {
+        seq: ++debugSeq,
+        t: new Date().toISOString(),
+        kind,
+        mode,
+        flags: { cap: captureReady, route: routeReady, announced, multi: finishingMulti },
+        rec: !!(recProc && recProc.Running && recProc.Running()),
+        ptt: !!(ptt && ptt.Running && ptt.Running()),
+      }
+      if (extra && typeof extra === "object") Object.assign(rec, extra)
+      debugBuf.push(rec)
+      if (debugBuf.length > 400) debugBuf.shift()
+      if (!debugFlushScheduled) {
+        debugFlushScheduled = true
+        task.delay(0.3, async () => {
+          debugFlushScheduled = false
+          try {
+            await App.WriteDataFileAsync("debug-log.json", JSON.stringify(debugBuf, null, 1))
+          } catch {}
+        })
+      }
+    } catch {}
+  }
+
   function setMode(m) {
+    const prevMode = mode
     mode = m
     dots = 1
     try {
@@ -186,6 +218,7 @@ module.exports = plugin.defineWindow((ctx) => {
     try {
       changed.Fire()
     } catch {}
+    logEvent("mode", { from: prevMode, to: m })
     if (m === "recording" || m === "transcribing") startAnim()
   }
 
@@ -358,6 +391,7 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function playCue(name) {
+    logEvent("cue", { name })
     try {
       void (async () => {
         let info = { ts: new Date().toISOString(), name }
@@ -374,6 +408,7 @@ module.exports = plugin.defineWindow((ctx) => {
         } catch (e) {
           info.error = String(e && e.message ? e.message : e)
         }
+        logEvent("cue-done", { name, ok: info.ok, code: info.code, error: info.error })
         try {
           await App.WriteDataFileAsync(`last-cue-${name}.json`, JSON.stringify(info, null, 2))
           await App.WriteDataFileAsync("last-cue.json", JSON.stringify(info, null, 2))
@@ -385,6 +420,7 @@ module.exports = plugin.defineWindow((ctx) => {
   function announceRecording() {
     if (announced || mode !== "recording" || !captureReady || !routeReady) return
     announced = true
+    logEvent("announce-start")
     // Событие route-ready приходит в момент смены профиля карты; сам SCO-линк
     // Bluetooth (HFP) поднимается ещё ~0.4-0.5 c, и звук, отданный раньше,
     // гарнитура не проигрывает. Даём линку дозреть.
@@ -524,6 +560,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
   async function transcribe(wavPath, model, lang, tag) {
     const outName = `voice-out-${Date.now()}-${tag || "x"}.txt`
+    logEvent("transcribe-begin", { tag, model: String(model).split("/").pop(), lang: lang || null })
     const outPath = `${App.TempDir()}/${outName}`
     const args = ["-q", "-m", model, "-o", outPath]
     if (lang) args.push("-l", lang)
@@ -531,6 +568,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const started = Date.now()
     const res = await Process.RunAsync({ program: CLI, args, timeout: 120 })
     const ms = Date.now() - started
+    logEvent("transcribe-end", { tag, ok: res.ok, code: res.code, ms, timedOut: res.timedOut })
     if (!res.ok) {
       const detail = res.error || res.timedOut
         ? (res.error || "timeout")
@@ -610,10 +648,14 @@ module.exports = plugin.defineWindow((ctx) => {
   function sendRec(cmd) {
     try {
       if (recProc && recProc.Write) {
-        recProc.Write(cmd + "\n")
+        const ok = recProc.Write(cmd + "\n")
+        logEvent("rec-cmd", { cmd, ok })
         return true
       }
-    } catch {}
+    } catch (e) {
+      logEvent("rec-cmd-error", { cmd, error: String(e && e.message ? e.message : e) })
+    }
+    logEvent("rec-cmd", { cmd, ok: false })
     return false
   }
 
@@ -625,6 +667,7 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function cancelCapture() {
+    logEvent("cancel-capture", { from: mode })
     armToken++
     resetCaptureFlags()
     hideRecToast()
@@ -633,14 +676,18 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function onSaved(path) {
+    logEvent("saved", { path })
     if (mode !== "finishing" && mode !== "transcribing") {
       log("unexpected saved event while mode =", mode, path)
+      logEvent("saved-unexpected", { mode, path })
       return
     }
     setMode("transcribing")
     const multi = finishingMulti
     try {
-      if (!(await fileReady(path))) throw new Error(T("saveFailed"))
+      const readyOk = await fileReady(path)
+      logEvent("file-ready", { readyOk })
+      if (!readyOk) throw new Error(T("saveFailed"))
       const ts = Date.now()
       const debug = {
         ts: new Date(ts).toISOString(),
@@ -668,13 +715,16 @@ module.exports = plugin.defineWindow((ctx) => {
         text = await recognizeAuto(path, debug)
       }
       await writeDebug(debug)
+      logEvent("recognized", { chosen: debug.chosen, len: text.length, ms: debug.ms })
 
       if (!Composer.Active()) {
+        logEvent("no-composer")
         toastError(T("noComposer"))
         return
       }
       if (text) {
         log("insert+submit:", text)
+        logEvent("insert-begin", { len: text.length })
         Composer.InsertText(text)
         Composer.Focus()
         await task.wait(0.12)
@@ -683,6 +733,7 @@ module.exports = plugin.defineWindow((ctx) => {
           after = Composer.Text() || ""
         } catch {}
         try {
+          logEvent("ydotool-begin")
           const r = await Process.RunAsync({
             program: "/usr/bin/ydotool",
             args: ["key", "28:1", "28:0"],
@@ -692,6 +743,7 @@ module.exports = plugin.defineWindow((ctx) => {
           try {
             after = Composer.Text() || ""
           } catch {}
+          logEvent("ydotool-end", { ok: r.ok, code: r.code, afterLen: after.length })
           try {
             await App.WriteDataFileAsync(
               "last-send.json",
@@ -719,9 +771,11 @@ module.exports = plugin.defineWindow((ctx) => {
         Toast.Info(T("appTitle"), T("nothingRecognized"))
       }
     } catch (e) {
+      logEvent("saved-error", { error: String(e && e.message ? e.message : e) })
       log("error:", String(e && e.message ? e.message : e))
       toastError(String(e && e.message ? e.message : e))
     } finally {
+      logEvent("saved-finish")
       resetCaptureFlags()
       setMode("idle")
       void pruneRecordings()
@@ -731,6 +785,7 @@ module.exports = plugin.defineWindow((ctx) => {
   function handleRecorderLine(raw) {
     const line = raw.trim()
     if (!line) return
+    logEvent("rec-line", { line: line.slice(0, 200) })
     if (line.startsWith("device ")) {
       log("recorder:", line)
       return
@@ -758,6 +813,7 @@ module.exports = plugin.defineWindow((ctx) => {
       return
     }
     if (line.startsWith("error")) {
+      logEvent("rec-error", { line })
       log("recorder error:", line)
       if (mode === "arming" || mode === "recording" || mode === "finishing") {
         hideRecToast()
@@ -777,10 +833,14 @@ module.exports = plugin.defineWindow((ctx) => {
         env: { VOICE_MIC_MATCH: "" },
         keepStdin: true,
       })
+      logEvent("recorder-spawned")
       recBuf = ""
       recProc.Output.Connect((stream, text) => {
         if (stream !== "stdout") {
-          if (stream === "stderr" && text) log("recorder stderr:", text.trim().slice(0, 300))
+          if (stream === "stderr" && text) {
+            log("recorder stderr:", text.trim().slice(0, 300))
+            logEvent("rec-stderr", { text: text.trim().slice(0, 300) })
+          }
           return
         }
         recBuf += text
@@ -793,21 +853,25 @@ module.exports = plugin.defineWindow((ctx) => {
       })
       recProc.Exited.Connect((exit) => {
         if (disposed) return
+        logEvent("recorder-exited", { exit })
         log("recorder exited:", JSON.stringify(exit))
         recProc = null
         task.delay(2, () => startRecorder())
       })
       log("recorder started")
     } catch (e) {
+      logEvent("recorder-spawn-error", { error: String(e && e.message ? e.message : e) })
       log("recorder start failed:", String(e && e.message ? e.message : e))
     }
   }
 
   function armWatchdog() {
     const wt = ++workToken
+    logEvent("watchdog-arm", { wt })
     task.delay(12, () => {
       if (workToken !== wt) return
       if (mode === "finishing" || mode === "transcribing") {
+        logEvent("watchdog-fire", { wt })
         log("watchdog: recognition stuck, resetting")
         toastError("Распознавание зависло — сбрасываю")
         resetCaptureFlags()
@@ -822,12 +886,24 @@ module.exports = plugin.defineWindow((ctx) => {
   // --- Push-to-talk (события evdev-листенера) ---
 
   async function onPttDown() {
-    if (mode !== "idle") return
-    if (!windowFocused || !Composer.Active()) return
+    if (mode !== "idle") {
+      logEvent("ptt-down-ignored", { reason: "mode", reasonMode: mode })
+      return
+    }
+    if (!windowFocused) {
+      logEvent("ptt-down-ignored", { reason: "window-not-focused" })
+      return
+    }
+    if (!Composer.Active()) {
+      logEvent("ptt-down-ignored", { reason: "no-composer" })
+      return
+    }
     if (!recProc) {
+      logEvent("ptt-down-ignored", { reason: "no-recorder" })
       toastError(T("recorderNotStarted"))
       return
     }
+    logEvent("ptt-down")
     stopSpeech()
     armToken++
     resetCaptureFlags()
@@ -840,6 +916,7 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function onPttStart() {
+    logEvent("ptt-start", { from: mode })
     if (mode === "arming") {
       setMode("recording")
       announceRecording()
@@ -847,6 +924,7 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function onPttStop() {
+    logEvent("ptt-stop", { from: mode })
     if (mode === "arming") {
       cancelCapture()
       return
@@ -861,12 +939,14 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function onPttCancel() {
+    logEvent("ptt-cancel", { from: mode })
     if (mode === "arming" || mode === "recording") cancelCapture()
   }
 
   // --- Клик по плашке: старт/стоп (тоже с отправкой) ---
 
   async function toggleByClick(multi) {
+    logEvent("click", { multi: !!multi, from: mode })
     if (mode === "arming" || mode === "recording") {
       if (mode === "recording") {
         playCue("stop")
@@ -880,12 +960,17 @@ module.exports = plugin.defineWindow((ctx) => {
       }
       return
     }
-    if (mode !== "idle") return
+    if (mode !== "idle") {
+      logEvent("click-ignored", { reason: "mode", reasonMode: mode })
+      return
+    }
     if (!Composer.Active()) {
+      logEvent("click-ignored", { reason: "no-composer" })
       toastError(T("openSession"))
       return
     }
     if (!recProc) {
+      logEvent("click-ignored", { reason: "no-recorder" })
       toastError(T("recorderNotStarted"))
       return
     }
@@ -958,6 +1043,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
   ctx.FocusChanged.Connect((focused) => {
     windowFocused = !!focused
+    logEvent("focus", { focused: windowFocused })
     if (!windowFocused && (mode === "arming" || mode === "recording")) cancelCapture()
   })
 
@@ -966,6 +1052,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
   function handlePttLine(line) {
     if (!line) return
+    logEvent("ptt-line", { line })
     if (line === "down") void onPttDown()
     else if (line === "start") onPttStart()
     else if (line === "stop") void onPttStop()
@@ -980,10 +1067,14 @@ module.exports = plugin.defineWindow((ctx) => {
         args: ["-u", LISTENER],
         env: { PTT_HOLD_DELAY },
       })
+      logEvent("ptt-spawned")
       pttBuf = ""
       ptt.Output.Connect((stream, text) => {
         if (stream !== "stdout") {
-          if (stream === "stderr" && text) log("ptt stderr:", text.trim().slice(0, 300))
+          if (stream === "stderr" && text) {
+            log("ptt stderr:", text.trim().slice(0, 300))
+            logEvent("ptt-stderr", { text: text.trim().slice(0, 300) })
+          }
           return
         }
         pttBuf += text
@@ -996,16 +1087,19 @@ module.exports = plugin.defineWindow((ctx) => {
       })
       ptt.Exited.Connect((exit) => {
         if (disposed) return
+        logEvent("ptt-exited", { exit })
         log("ptt listener exited:", JSON.stringify(exit))
         ptt = null
         task.delay(2, () => startListener())
       })
       log("ptt listener started")
     } catch (e) {
+      logEvent("ptt-spawn-error", { error: String(e && e.message ? e.message : e) })
       log("ptt listener start failed:", String(e && e.message ? e.message : e))
     }
   }
 
+  logEvent("plugin-start", { contract: ctx.contract, locale: LOCALE, root: ROOT })
   void (async () => {
     try {
       await ensureBaseAssets()
