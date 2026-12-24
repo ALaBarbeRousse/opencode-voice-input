@@ -171,6 +171,16 @@ class Session:
         closed = threading.Event()
 
         def closer():
+            # Ждём, пока callback вернёт paComplete и поток станет неактивным;
+            # только после этого stop_stream()/close() не блокируются.
+            deadline = time.time() + 0.3
+            while time.time() < deadline:
+                try:
+                    if not stream.is_active():
+                        break
+                except Exception:
+                    break
+                time.sleep(0.02)
             try:
                 stream.stop_stream()
             except Exception:
@@ -195,40 +205,32 @@ class Session:
         self.stop_ev.set()
         stream = self.stream
         self.stream = None
-        # Отвечаем плагину сразу, не дожидаясь закрытия PortAudio
-        if cancel:
-            emit("cancelled")
-            if stream is not None:
-                self._close_async(stream)
-            return
-        if not self.open_done.is_set() and not self.ready:
-            # Поток ещё не успел открыться — подождём немного в фоне,
-            # но не блокируем главный цикл навсегда.
+        # stop_ev заставляет callback вернуть paComplete — PortAudio сам
+        # останавливает поток. Не зовём stop_stream(), пока он ещё активен
+        # (это может заблокироваться). Даём callback'у ~0.25 c на завершение.
+        if not cancel and not self.open_done.is_set() and not self.ready:
             self.open_done.wait(timeout=0.5)
             stream = self.stream
             self.stream = None
-        if self.error:
+        if cancel:
+            emit("cancelled")
+        elif self.error:
             emit("error-saved " + self.error.replace("\n", " "))
-            if stream is not None:
-                self._close_async(stream)
-            return
-        if not self.ready:
+        elif not self.ready:
             emit("error microphone-not-ready")
-            if stream is not None:
-                self._close_async(stream)
-            return
-        try:
-            with self.lock:
-                data = b"".join(self.frames)
-            path = os.path.join(out_dir, f"rec-{int(time.time() * 1000)}.wav")
-            with wave.open(path, "wb") as w:
-                w.setnchannels(CHANNELS)
-                w.setsampwidth(2)
-                w.setframerate(RATE)
-                w.writeframes(data)
-            emit("saved " + path)
-        except Exception as e:
-            emit("error " + str(e).replace("\n", " "))
+        else:
+            try:
+                with self.lock:
+                    data = b"".join(self.frames)
+                path = os.path.join(out_dir, f"rec-{int(time.time() * 1000)}.wav")
+                with wave.open(path, "wb") as w:
+                    w.setnchannels(CHANNELS)
+                    w.setsampwidth(2)
+                    w.setframerate(RATE)
+                    w.writeframes(data)
+                emit("saved " + path)
+            except Exception as e:
+                emit("error " + str(e).replace("\n", " "))
         if stream is not None:
             self._close_async(stream)
 
@@ -260,3 +262,4 @@ try:
     pa.terminate()
 except Exception:
     pass
+os._exit(0)

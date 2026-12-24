@@ -274,11 +274,11 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function ensureBaseAssets() {
-    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.5.0/gui/assets"
+    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.5.1/gui/assets"
     const items = [
       { dest: `${ROOT}/bin/transcribe-cli`, src: `${ASSETS}/bin/transcribe-cli`, url: `${RAW}/bin/transcribe-cli`, sha: "9abe5a2eb1ef63612c407194345183527677bba6f69bf2274db9e47c49751076", mode: "755" },
       { dest: `${ROOT}/bin/ptt-listener.py`, src: `${ASSETS}/bin/ptt-listener.py`, url: `${RAW}/bin/ptt-listener.py`, sha: "c9814cad81f91870cd361fa837650ced27f27798c0ccb36fe56e3bf394df08ca", mode: "644" },
-      { dest: `${ROOT}/bin/voice-recorder.py`, src: `${ASSETS}/bin/voice-recorder.py`, url: `${RAW}/bin/voice-recorder.py`, sha: "c8410c88dd5e324449b9ab95f820297b9bd086339ffd4bf3ab4b96a93dc24925", mode: "644" },
+      { dest: `${ROOT}/bin/voice-recorder.py`, src: `${ASSETS}/bin/voice-recorder.py`, url: `${RAW}/bin/voice-recorder.py`, sha: "a827b8e53e5621a887e862f0e293ba62dd23b11335fddb286f3cea2e8052520e", mode: "644" },
       { dest: `${ROOT}/sounds/start.wav`, src: `${ASSETS}/sounds/start.wav`, url: `${RAW}/sounds/start.wav`, sha: "f36048517cbb40f172f17469c9d1482c4b83be44944a41938d82ba204e4c446a", mode: "644" },
       { dest: `${ROOT}/sounds/stop.wav`, src: `${ASSETS}/sounds/stop.wav`, url: `${RAW}/sounds/stop.wav`, sha: "c7bd15f61f273a24eb0501e724342704248ee3dbd70149fc0ad21d8a34276f87", mode: "644" },
     ]
