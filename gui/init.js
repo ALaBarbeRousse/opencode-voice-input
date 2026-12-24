@@ -90,6 +90,8 @@ module.exports = plugin.defineWindow((ctx) => {
       noParakeet: "Нет модели Parakeet",
       noComposer: "Нет активного поля ввода (откройте сессию или черновик)",
       insertedEnter: "Текст вставлен — нажмите Enter",
+      submitPending: "Отправка через {0} с — Esc отменяет",
+      submitCancelled: "Отправка отменена — текст остался в композере",
       nothingRecognized: "Ничего не распознано",
       recordFailed: "Запись не удалась: {0}",
       recorderNotStarted: "Рекордер не запущен",
@@ -126,6 +128,8 @@ module.exports = plugin.defineWindow((ctx) => {
       noParakeet: "Parakeet model not available",
       noComposer: "No active composer (open a session or draft)",
       insertedEnter: "Text inserted — press Enter",
+      submitPending: "Sending in {0} s — Esc cancels",
+      submitCancelled: "Send cancelled — text stays in the composer",
       nothingRecognized: "Nothing recognized",
       recordFailed: "Recording failed: {0}",
       recorderNotStarted: "Recorder is not running",
@@ -147,6 +151,12 @@ module.exports = plugin.defineWindow((ctx) => {
       cmdMultiKeywords: "voice dictation microphone parakeet multilingual",
     },
   }
+  const submitMode = (() => {
+    const v = String(opt.submitMode || "").toLowerCase()
+    return v === "auto" || v === "insert" || v === "confirm" ? v : "confirm"
+  })()
+  const confirmDelayMs = Math.max(200, Number(opt.confirmDelayMs == null ? 1000 : opt.confirmDelayMs) || 1000)
+
   function T(key, ...args) {
     let str = (I18N[LOCALE] && I18N[LOCALE][key]) || I18N.en[key] || key
     for (let i = 0; i < args.length; i++) str = str.replace(`{${i}}`, String(args[i]))
@@ -171,6 +181,7 @@ module.exports = plugin.defineWindow((ctx) => {
   let recProc = null
   let recBuf = ""
   let workToken = 0
+  let pendingSubmit = null
   const recDir = `${App.PluginDataDir()}/recordings`
   const modelPaths = { gigaam: null, parakeet: null }
   let modelsDownloading = false
@@ -274,10 +285,10 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function ensureBaseAssets() {
-    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.5.1/gui/assets"
+    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.6.0/gui/assets"
     const items = [
       { dest: `${ROOT}/bin/transcribe-cli`, src: `${ASSETS}/bin/transcribe-cli`, url: `${RAW}/bin/transcribe-cli`, sha: "9abe5a2eb1ef63612c407194345183527677bba6f69bf2274db9e47c49751076", mode: "755" },
-      { dest: `${ROOT}/bin/ptt-listener.py`, src: `${ASSETS}/bin/ptt-listener.py`, url: `${RAW}/bin/ptt-listener.py`, sha: "c9814cad81f91870cd361fa837650ced27f27798c0ccb36fe56e3bf394df08ca", mode: "644" },
+      { dest: `${ROOT}/bin/ptt-listener.py`, src: `${ASSETS}/bin/ptt-listener.py`, url: `${RAW}/bin/ptt-listener.py`, sha: "6c56afd40107b0b1b7faea5255b787dc0dbdc67bef8d3a7b3bab01e1d647f93a", mode: "644" },
       { dest: `${ROOT}/bin/voice-recorder.py`, src: `${ASSETS}/bin/voice-recorder.py`, url: `${RAW}/bin/voice-recorder.py`, sha: "a827b8e53e5621a887e862f0e293ba62dd23b11335fddb286f3cea2e8052520e", mode: "644" },
       { dest: `${ROOT}/sounds/start.wav`, src: `${ASSETS}/sounds/start.wav`, url: `${RAW}/sounds/start.wav`, sha: "f36048517cbb40f172f17469c9d1482c4b83be44944a41938d82ba204e4c446a", mode: "644" },
       { dest: `${ROOT}/sounds/stop.wav`, src: `${ASSETS}/sounds/stop.wav`, url: `${RAW}/sounds/stop.wav`, sha: "c7bd15f61f273a24eb0501e724342704248ee3dbd70149fc0ad21d8a34276f87", mode: "644" },
@@ -725,49 +736,24 @@ module.exports = plugin.defineWindow((ctx) => {
         return
       }
       if (text) {
-        log("insert+submit:", text)
-        logEvent("insert-begin", { len: text.length })
+        log("insert:", text)
+        logEvent("insert-begin", { len: text.length, submitMode })
+        let prevText = ""
+        try {
+          prevText = Composer.Text() || ""
+        } catch {}
+        const targetSession = currentSessionId()
+        logEvent("insert-target", { targetSession, submitMode })
         Composer.InsertText(text)
         Composer.Focus()
         await task.wait(0.12)
-        let after = ""
-        try {
-          after = Composer.Text() || ""
-        } catch {}
-        try {
-          logEvent("ydotool-begin")
-          const r = await Process.RunAsync({
-            program: "/usr/bin/ydotool",
-            args: ["key", "28:1", "28:0"],
-            timeout: 5,
-          })
-          await task.wait(0.2)
-          try {
-            after = Composer.Text() || ""
-          } catch {}
-          logEvent("ydotool-end", { ok: r.ok, code: r.code, afterLen: after.length })
-          try {
-            await App.WriteDataFileAsync(
-              "last-send.json",
-              JSON.stringify(
-                {
-                  ts: new Date().toISOString(),
-                  textLen: text.length,
-                  send: { ok: r.ok, code: r.code, stderr: (r.stderr || "").slice(0, 200), error: r.error },
-                  afterLen: after.length,
-                  after: after.slice(0, 200),
-                },
-                null,
-                2,
-              ),
-            )
-          } catch {}
-        } catch (e) {
-          log("ydotool send failed:", String(e && e.message ? e.message : e))
-        }
-        if (after.trim().length > 0) {
-          log("not submitted; left in composer")
+        if (submitMode === "insert") {
+          logEvent("submit-mode-insert")
           Toast.Info(T("appTitle"), T("insertedEnter"))
+        } else if (submitMode === "confirm") {
+          scheduleConfirmSubmit(text, prevText, targetSession)
+        } else {
+          await doSubmit(text, "auto", targetSession)
         }
       } else {
         Toast.Info(T("appTitle"), T("nothingRecognized"))
@@ -781,6 +767,137 @@ module.exports = plugin.defineWindow((ctx) => {
       resetCaptureFlags()
       setMode("idle")
       void pruneRecordings()
+    }
+  }
+
+  function currentSessionId() {
+    try {
+      const r = Sessions.Routed()
+      return r && r.id ? String(r.id) : ""
+    } catch {
+      return ""
+    }
+  }
+
+  function dismissPendingToast(p) {
+    try {
+      if (p && p.toast) p.toast.Dismiss()
+    } catch {}
+  }
+
+  function cancelPendingSubmit(reason, showToast) {
+    const p = pendingSubmit
+    if (!p) return
+    pendingSubmit = null
+    try {
+      if (p.timer) task.cancel(p.timer)
+    } catch {}
+    dismissPendingToast(p)
+    logEvent("submit-cancelled", { reason })
+    if (showToast !== false) {
+      try {
+        Toast.Info(T("appTitle"), T("submitCancelled"))
+      } catch {}
+    }
+    try {
+      Composer.Focus()
+    } catch {}
+  }
+
+  function scheduleConfirmSubmit(text, prevText, targetSession) {
+    cancelPendingSubmit("superseded", false)
+    const seconds = (confirmDelayMs / 1000).toFixed(1).replace(/\.0$/, "")
+    const p = { prevText, text, toast: null, timer: null, targetSession }
+    pendingSubmit = p
+    logEvent("submit-pending", { delayMs: confirmDelayMs, targetSession })
+    try {
+      p.toast = Toast.Show({
+        title: T("appTitle"),
+        description: T("submitPending", seconds),
+        duration: Math.ceil(confirmDelayMs / 1000) + 3,
+      })
+    } catch {}
+    p.timer = task.delay(confirmDelayMs / 1000, () => {
+      if (pendingSubmit !== p) return
+      pendingSubmit = null
+      dismissPendingToast(p)
+      if (!windowFocused || !Composer.Active()) {
+        logEvent("submit-cancelled", { reason: "lost-focus" })
+        return
+      }
+      if (p.targetSession && currentSessionId() !== p.targetSession) {
+        logEvent("submit-cancelled", { reason: "session-changed", targetSession: p.targetSession, current: currentSessionId() })
+        try {
+          Toast.Info(T("appTitle"), T("submitCancelled"))
+        } catch {}
+        return
+      }
+      void doSubmit(text, "confirm", p.targetSession)
+    })
+  }
+
+  async function doSubmit(text, source, targetSession) {
+    let after = ""
+    try {
+      after = Composer.Text() || ""
+    } catch {}
+    if (!windowFocused || !Composer.Active()) {
+      logEvent("submit-skipped", { source, reason: "no-focus-or-composer" })
+      return
+    }
+    if (targetSession && currentSessionId() !== targetSession) {
+      logEvent("submit-skipped", { source, reason: "session-changed", targetSession, current: currentSessionId() })
+      try {
+        Toast.Info(T("appTitle"), T("submitCancelled"))
+      } catch {}
+      return
+    }
+    // Возвращаем фокус в композер именно текущей сессии и ещё раз проверяем,
+    // что сессия не сменилась, прежде чем нажимать глобальный Enter.
+    try {
+      Composer.Focus()
+    } catch {}
+    await task.wait(0.06)
+    if (!windowFocused || !Composer.Active() || (targetSession && currentSessionId() !== targetSession)) {
+      logEvent("submit-skipped", { source, reason: "focus-or-session-changed-before-enter", targetSession, current: currentSessionId() })
+      return
+    }
+    try {
+      logEvent("ydotool-begin", { source, targetSession, focused: (() => { try { return Composer.Focused() } catch { return null } })() })
+      const r = await Process.RunAsync({
+        program: "/usr/bin/ydotool",
+        args: ["key", "28:1", "28:0"],
+        timeout: 5,
+      })
+      await task.wait(0.2)
+      try {
+        after = Composer.Text() || ""
+      } catch {}
+      logEvent("ydotool-end", { ok: r.ok, code: r.code, afterLen: after.length })
+      try {
+        await App.WriteDataFileAsync(
+          "last-send.json",
+          JSON.stringify(
+            {
+              ts: new Date().toISOString(),
+              textLen: text.length,
+              submitMode: source,
+              send: { ok: r.ok, code: r.code, stderr: (r.stderr || "").slice(0, 200), error: r.error },
+              afterLen: after.length,
+              after: after.slice(0, 200),
+            },
+            null,
+            2,
+          ),
+        )
+      } catch {}
+    } catch (e) {
+      log("ydotool send failed:", String(e && e.message ? e.message : e))
+      logEvent("ydotool-error", { error: String(e && e.message ? e.message : e) })
+    }
+    if (after.trim().length > 0) {
+      log("not submitted; left in composer")
+      Toast.Info(T("appTitle"), T("insertedEnter"))
     }
   }
 
@@ -906,6 +1023,7 @@ module.exports = plugin.defineWindow((ctx) => {
       return
     }
     logEvent("ptt-down")
+    if (pendingSubmit) cancelPendingSubmit("new-recording", false)
     stopSpeech()
     armToken++
     resetCaptureFlags()
@@ -989,6 +1107,7 @@ module.exports = plugin.defineWindow((ctx) => {
       toastError(T("recorderNotStarted"))
       return
     }
+    if (pendingSubmit) cancelPendingSubmit("new-recording", false)
     stopSpeech()
     armToken++
     resetCaptureFlags()
@@ -1059,6 +1178,7 @@ module.exports = plugin.defineWindow((ctx) => {
   ctx.FocusChanged.Connect((focused) => {
     windowFocused = !!focused
     logEvent("focus", { focused: windowFocused })
+    if (!windowFocused && pendingSubmit) cancelPendingSubmit("lost-focus", true)
     if (!windowFocused && (mode === "arming" || mode === "recording")) cancelCapture()
   })
 
@@ -1068,6 +1188,10 @@ module.exports = plugin.defineWindow((ctx) => {
   function handlePttLine(line) {
     if (!line) return
     logEvent("ptt-line", { line })
+    if (line === "escape") {
+      if (pendingSubmit) cancelPendingSubmit("escape", true)
+      return
+    }
     if (line === "down") void onPttDown()
     else if (line === "start") onPttStart()
     else if (line === "stop") void onPttStop()
@@ -1135,6 +1259,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
   return () => {
     disposed = true
+    if (pendingSubmit) cancelPendingSubmit("dispose", false)
     hideRecToast()
     sendRec("quit")
     stopSpeech()

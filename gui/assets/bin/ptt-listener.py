@@ -124,6 +124,8 @@ def main() -> None:
                 code = ev.code
                 if ev.value == 1:  # press
                     pressed.add(code)
+                    if code == ecodes.KEY_ESC:
+                        emit("escape")
                     chord, other = chord_state()
                     if code not in MODS and chord:
                         if state in ("pending", "active"):

@@ -2,7 +2,7 @@
 
 Offline push-to-talk voice input for **OpenCode Desktop (Rune)** — no Handy, no cloud services.
 
-- **Push-to-talk:** hold **left Ctrl + right Ctrl**, wait for the "low → high" cue, speak, release either key — "high → low" cue, the text is recognized, inserted into the composer and submitted.
+- **Push-to-talk:** hold **left Ctrl + right Ctrl**, wait for the "low → high" cue, speak, release either key — "high → low" cue, the text is recognized and inserted into the composer. By default (`submitMode: "confirm"`) it is submitted after 1 second; **Esc** cancels the submit and leaves the text in the composer.
 - **Indicator:** the composer pill always has a microphone: `🎤 Voice` → `🎤 recording.` / `..` / `...` → `🎤 recognizing.` / `..` / `...`.
 - **Recognition:** local CPU inference via [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp):
   - **GigaAM v4 E2E-RNN-T Q8_0** (ru+en) — primary model, very fast (~0.2–0.5 s per phrase);
@@ -58,6 +58,8 @@ Or pass options:
       "package": "./plugins/voice-input",
       "options": {
         "lang": "en",
+        "submitMode": "confirm",
+        "confirmDelayMs": 1000,
         "rootDir": "/custom/path/voice-input",
         "assetsDir": "/custom/path/voice-input/gui/assets",
         "piperSay": "/path/to/piper-say",
@@ -75,6 +77,7 @@ Or pass options:
 - **Left Ctrl + right Ctrl** (hold ≥ 0.3 s): start cue, recording, release either key → stop cue → recognition → submit.
 - Pressing/releasing another key while holding (e.g. `Ctrl+Alt+T`), or releasing before confirmation, cancels the recording without sending.
 - **Click the `🎤 Voice` pill** — same as the hotkey, by mouse.
+- **Submit mode (`submitMode`):** `"confirm"` (default — insert, then submit after `confirmDelayMs` = 1000 ms, Esc cancels), `"auto"` (submit immediately), `"insert"` (insert only, no submit). If you switch to another session or window during confirmation, the submit is cancelled.
 - Palette command **"Voice input: Parakeet (multilingual)"** — records and recognizes with Parakeet instead of auto-selection.
 - Works only while the OpenCode window is focused; losing focus cancels the recording.
 
