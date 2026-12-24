@@ -168,6 +168,7 @@ module.exports = plugin.defineWindow((ctx) => {
   let finishingMulti = false
   let recProc = null
   let recBuf = ""
+  let workToken = 0
   const recDir = `${App.PluginDataDir()}/recordings`
   const modelPaths = { gigaam: null, parakeet: null }
   let modelsDownloading = false
@@ -238,11 +239,11 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function ensureBaseAssets() {
-    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.3.0/gui/assets"
+    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.4.0/gui/assets"
     const items = [
       { dest: `${ROOT}/bin/transcribe-cli`, src: `${ASSETS}/bin/transcribe-cli`, url: `${RAW}/bin/transcribe-cli`, sha: "9abe5a2eb1ef63612c407194345183527677bba6f69bf2274db9e47c49751076", mode: "755" },
       { dest: `${ROOT}/bin/ptt-listener.py`, src: `${ASSETS}/bin/ptt-listener.py`, url: `${RAW}/bin/ptt-listener.py`, sha: "c9814cad81f91870cd361fa837650ced27f27798c0ccb36fe56e3bf394df08ca", mode: "644" },
-      { dest: `${ROOT}/bin/voice-recorder.py`, src: `${ASSETS}/bin/voice-recorder.py`, url: `${RAW}/bin/voice-recorder.py`, sha: "0a6d64a19e9b770e77e73ee01c5a689581a5323c4557c1d572182da53cb81e49", mode: "644" },
+      { dest: `${ROOT}/bin/voice-recorder.py`, src: `${ASSETS}/bin/voice-recorder.py`, url: `${RAW}/bin/voice-recorder.py`, sha: "06b8f6912ce43129b27bc5f5db3421a75562903c2b50d1555c69e2dfc249f050", mode: "644" },
       { dest: `${ROOT}/sounds/start.wav`, src: `${ASSETS}/sounds/start.wav`, url: `${RAW}/sounds/start.wav`, sha: "f36048517cbb40f172f17469c9d1482c4b83be44944a41938d82ba204e4c446a", mode: "644" },
       { dest: `${ROOT}/sounds/stop.wav`, src: `${ASSETS}/sounds/stop.wav`, url: `${RAW}/sounds/stop.wav`, sha: "c7bd15f61f273a24eb0501e724342704248ee3dbd70149fc0ad21d8a34276f87", mode: "644" },
     ]
@@ -802,6 +803,22 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
+  function armWatchdog() {
+    const wt = ++workToken
+    task.delay(12, () => {
+      if (workToken !== wt) return
+      if (mode === "finishing" || mode === "transcribing") {
+        log("watchdog: recognition stuck, resetting")
+        toastError("Распознавание зависло — сбрасываю")
+        resetCaptureFlags()
+        setMode("idle")
+        try {
+          if (recProc && recProc.Running()) recProc.Kill()
+        } catch {}
+      }
+    })
+  }
+
   // --- Push-to-talk (события evdev-листенера) ---
 
   async function onPttDown() {
@@ -840,6 +857,7 @@ module.exports = plugin.defineWindow((ctx) => {
     finishingMulti = forceMulti
     setMode("finishing")
     sendRec("stop")
+    armWatchdog()
   }
 
   function onPttCancel() {
@@ -856,6 +874,7 @@ module.exports = plugin.defineWindow((ctx) => {
         finishingMulti = forceMulti
         setMode("finishing")
         sendRec("stop")
+        armWatchdog()
       } else {
         cancelCapture()
       }

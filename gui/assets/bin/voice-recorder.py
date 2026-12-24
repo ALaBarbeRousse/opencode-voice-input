@@ -2,10 +2,13 @@
 """Микрофонный рекордер для voice-input плагина (PyAudio -> WAV 16 кГц моно).
 
 Управление — строками в stdin:
-  start   — начать запись (в фоне), по готовности потока печатает "ready"
+  start   — начать запись (callback-режим PyAudio), по первому чанку печатает "ready"
   stop    — остановить, сохранить WAV в out_dir, напечатать "saved <path>"
   cancel  — остановить и выбросить запись, напечатать "cancelled"
   quit    — выйти
+
+Также печатает "route-ready", когда PipeWire переключил гарнитуру в профиль
+с микрофоном (событие pactl subscribe; если профиль уже headset — сразу).
 
 Устройство ввода: $VOICE_MIC_MATCH (подстрока имени; по умолчанию пусто —
 системный источник по умолчанию). Если задано и не найдено — default.
@@ -61,15 +64,18 @@ emit(f"device {dev_index} {dev_name}")
 class Session:
     def __init__(self):
         self.frames = []
+        self.lock = threading.Lock()
         self.stop_ev = threading.Event()
         self.cancel = False
         self.error = None
         self.ready = False
-        self.thread = None
+        self.stream = None
+        self.route_thread_started = False
 
+    # --- фоновое ожидание смены профиля гарнитуры ---
     def watch_route(self):
-        """Дождаться, пока PipeWire переключит гарнитуру в режим с микрофоном
-        (по событию pactl subscribe), и послать "route-ready"."""
+        """Дождаться, пока PipeWire переключит гарнитуру в режим с микрофоном,
+        и послать "route-ready"."""
         try:
             env = dict(os.environ, LC_ALL="C")
             cur = subprocess.run(
@@ -84,7 +90,7 @@ class Session:
                 elif in_card and "Active Profile:" in line:
                     active = line.split(":", 1)[1].strip().lower()
                     break
-            if "headset" in active or active.startswith("headset"):
+            if "headset" in active:
                 emit("route-ready")
                 return
             sub = subprocess.Popen(
@@ -115,58 +121,70 @@ class Session:
             emit("warning route-watch " + str(e).replace("\n", " "))
         emit("route-ready")
 
-    def run(self):
-        stream = None
+    # --- PortAudio callback (не блокируется, поэтому stop/cancel не зависают) ---
+    def _cb(self, in_data, frame_count, time_info, status):
+        if self.stop_ev.is_set():
+            return (None, pyaudio.paComplete)
+        if in_data:
+            with self.lock:
+                self.frames.append(bytes(in_data))
+            if not self.ready:
+                self.ready = True
+                emit("ready")
+                if not self.route_thread_started:
+                    self.route_thread_started = True
+                    threading.Thread(target=self.watch_route, daemon=True).start()
+        return (None, pyaudio.paContinue)
+
+    def start(self):
         try:
-            stream = pa.open(
+            self.stream = pa.open(
                 format=pyaudio.paInt16,
                 channels=CHANNELS,
                 rate=RATE,
                 input=True,
                 input_device_index=dev_index,
                 frames_per_buffer=CHUNK,
+                stream_callback=self._cb,
             )
-            # Ждём первый реальный чанк: так "ready" означает, что
-            # аудиопоток реально пошёл (у Bluetooth гарнитуры к этому моменту
-            # уже переключился профиль на HFP и звук снова маршрутизируется).
-            first = stream.read(CHUNK, exception_on_overflow=False)
-            self.frames.append(first)
-            self.ready = True
-            emit("ready")
-            threading.Thread(target=self.watch_route, daemon=True).start()
-            while not self.stop_ev.is_set():
-                try:
-                    data = stream.read(CHUNK, exception_on_overflow=False)
-                except Exception as e:
-                    self.error = str(e)
-                    break
-                self.frames.append(data)
+            self.stream.start_stream()
         except Exception as e:
             self.error = str(e)
             emit("error " + str(e).replace("\n", " "))
-        finally:
-            if stream is not None:
-                try:
-                    stream.stop_stream()
-                    stream.close()
-                except Exception:
-                    pass
-            if self.cancel:
-                emit("cancelled")
-                return
-            if self.error:
-                emit("error-saved " + self.error.replace("\n", " "))
-                return
+
+    def stop(self, cancel=False):
+        self.cancel = cancel
+        self.stop_ev.set()
+        stream = self.stream
+        self.stream = None
+        if stream is not None:
             try:
-                path = os.path.join(out_dir, f"rec-{int(time.time() * 1000)}.wav")
-                with wave.open(path, "wb") as w:
-                    w.setnchannels(CHANNELS)
-                    w.setsampwidth(2)
-                    w.setframerate(RATE)
-                    w.writeframes(b"".join(self.frames))
-                emit("saved " + path)
+                stream.stop_stream()
             except Exception as e:
-                emit("error " + str(e).replace("\n", " "))
+                if not self.error:
+                    self.error = str(e)
+            try:
+                stream.close()
+            except Exception:
+                pass
+        if cancel:
+            emit("cancelled")
+            return
+        if self.error:
+            emit("error-saved " + self.error.replace("\n", " "))
+            return
+        try:
+            with self.lock:
+                data = b"".join(self.frames)
+            path = os.path.join(out_dir, f"rec-{int(time.time() * 1000)}.wav")
+            with wave.open(path, "wb") as w:
+                w.setnchannels(CHANNELS)
+                w.setsampwidth(2)
+                w.setframerate(RATE)
+                w.writeframes(data)
+            emit("saved " + path)
+        except Exception as e:
+            emit("error " + str(e).replace("\n", " "))
 
 
 session = None
@@ -177,24 +195,19 @@ for raw in sys.stdin:
             emit("error already-recording")
             continue
         session = Session()
-        session.thread = threading.Thread(target=session.run, daemon=True)
-        session.thread.start()
+        session.start()
     elif cmd == "stop":
         if session is not None:
-            session.stop_ev.set()
-            session.thread.join(timeout=5)
+            session.stop(cancel=False)
             session = None
     elif cmd == "cancel":
         if session is not None:
-            session.cancel = True
-            session.stop_ev.set()
-            session.thread.join(timeout=5)
+            session.stop(cancel=True)
             session = None
     elif cmd == "quit":
         if session is not None:
-            session.cancel = True
-            session.stop_ev.set()
-            session.thread.join(timeout=2)
+            session.stop(cancel=True)
+            session = None
         break
 
 try:

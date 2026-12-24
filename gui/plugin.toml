@@ -1,6 +1,6 @@
 id = "voice-input"
 name = "Voice Input"
-version = "1.3.0"
+version = "1.4.0"
 contract = "1.22"
 entry = "init.js"
 description = "Offline voice dictation into the composer: push-to-talk left+right Ctrl, GigaAM v4 + Parakeet, short replies spoken via piper."
