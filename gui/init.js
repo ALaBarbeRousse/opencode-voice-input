@@ -92,6 +92,7 @@ module.exports = plugin.defineWindow((ctx) => {
       insertedEnter: "Текст вставлен — нажмите Enter",
       submitPending: "Отправка через {0} с — Esc отменяет",
       submitCancelled: "Отправка отменена — текст остался в композере",
+      sessionChanged: "Сессия изменилась во время записи/распознавания — текст не вставлен, повторите диктовку",
       nothingRecognized: "Ничего не распознано",
       recordFailed: "Запись не удалась: {0}",
       recorderNotStarted: "Рекордер не запущен",
@@ -130,6 +131,7 @@ module.exports = plugin.defineWindow((ctx) => {
       insertedEnter: "Text inserted — press Enter",
       submitPending: "Sending in {0} s — Esc cancels",
       submitCancelled: "Send cancelled — text stays in the composer",
+      sessionChanged: "Session changed during recording/recognition — text not inserted, please dictate again",
       nothingRecognized: "Nothing recognized",
       recordFailed: "Recording failed: {0}",
       recorderNotStarted: "Recorder is not running",
@@ -181,6 +183,7 @@ module.exports = plugin.defineWindow((ctx) => {
   let recProc = null
   let recBuf = ""
   let workToken = 0
+  let captureSessionId = ""
   let pendingSubmit = null
   const recDir = `${App.PluginDataDir()}/recordings`
   const modelPaths = { gigaam: null, parakeet: null }
@@ -677,6 +680,7 @@ module.exports = plugin.defineWindow((ctx) => {
     captureReady = false
     routeReady = false
     finishingMulti = false
+    captureSessionId = ""
   }
 
   function cancelCapture() {
@@ -730,6 +734,13 @@ module.exports = plugin.defineWindow((ctx) => {
       await writeDebug(debug)
       logEvent("recognized", { chosen: debug.chosen, len: text.length, ms: debug.ms })
 
+      const nowSession = currentSessionId()
+      logEvent("insert-check", { captureSessionId, current: nowSession })
+      if (captureSessionId && nowSession !== captureSessionId) {
+        logEvent("insert-aborted-session-changed", { captureSessionId, current: nowSession })
+        toastError(T("sessionChanged"))
+        return
+      }
       if (!Composer.Active()) {
         logEvent("no-composer")
         toastError(T("noComposer"))
@@ -1027,6 +1038,8 @@ module.exports = plugin.defineWindow((ctx) => {
     stopSpeech()
     armToken++
     resetCaptureFlags()
+    captureSessionId = currentSessionId()
+    logEvent("capture-session", { captureSessionId })
     forceMulti = false
     setMode("arming")
     if (!sendRec("start")) {
@@ -1111,6 +1124,8 @@ module.exports = plugin.defineWindow((ctx) => {
     stopSpeech()
     armToken++
     resetCaptureFlags()
+    captureSessionId = currentSessionId()
+    logEvent("capture-session", { captureSessionId })
     forceMulti = !!multi
     setMode("recording")
     if (!sendRec("start")) {

@@ -81,6 +81,8 @@ Or pass options:
 - Palette command **"Voice input: Parakeet (multilingual)"** — records and recognizes with Parakeet instead of auto-selection.
 - Works only while the OpenCode window is focused; losing focus cancels the recording.
 
+- If you switch to another session while recording or recognizing, the text is not inserted (a warning is shown) — repeat the dictation in the intended session.
+
 ## How it works
 
 - `init.js` — OpenCode GUI plugin: composer pill, PTT state machine, model selection, text insertion/submission, TTS replies, model downloads, localization.

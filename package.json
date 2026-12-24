@@ -1,6 +1,6 @@
 {
   "name": "opencode-voice-input",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "Offline push-to-talk voice input plugin for OpenCode Desktop (Rune): GigaAM v4 + Parakeet via transcribe.cpp, auto-download models, optional spoken replies.",
   "license": "MIT",
   "type": "module",
