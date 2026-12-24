@@ -182,7 +182,7 @@ module.exports = plugin.defineWindow((ctx) => {
   let finishingMulti = false
   let recProc = null
   let recBuf = ""
-  let workToken = 0
+  let captureGen = 0
   let captureSessionId = ""
   let pendingSubmit = null
   const recDir = `${App.PluginDataDir()}/recordings`
@@ -288,11 +288,11 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function ensureBaseAssets() {
-    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.6.0/gui/assets"
+    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.6.2/gui/assets"
     const items = [
       { dest: `${ROOT}/bin/transcribe-cli`, src: `${ASSETS}/bin/transcribe-cli`, url: `${RAW}/bin/transcribe-cli`, sha: "9abe5a2eb1ef63612c407194345183527677bba6f69bf2274db9e47c49751076", mode: "755" },
       { dest: `${ROOT}/bin/ptt-listener.py`, src: `${ASSETS}/bin/ptt-listener.py`, url: `${RAW}/bin/ptt-listener.py`, sha: "6c56afd40107b0b1b7faea5255b787dc0dbdc67bef8d3a7b3bab01e1d647f93a", mode: "644" },
-      { dest: `${ROOT}/bin/voice-recorder.py`, src: `${ASSETS}/bin/voice-recorder.py`, url: `${RAW}/bin/voice-recorder.py`, sha: "a827b8e53e5621a887e862f0e293ba62dd23b11335fddb286f3cea2e8052520e", mode: "644" },
+      { dest: `${ROOT}/bin/voice-recorder.py`, src: `${ASSETS}/bin/voice-recorder.py`, url: `${RAW}/bin/voice-recorder.py`, sha: "abebd1060675916039083ab3def36a8459a801822400579789bffaf9432abf5c", mode: "644" },
       { dest: `${ROOT}/sounds/start.wav`, src: `${ASSETS}/sounds/start.wav`, url: `${RAW}/sounds/start.wav`, sha: "f36048517cbb40f172f17469c9d1482c4b83be44944a41938d82ba204e4c446a", mode: "644" },
       { dest: `${ROOT}/sounds/stop.wav`, src: `${ASSETS}/sounds/stop.wav`, url: `${RAW}/sounds/stop.wav`, sha: "c7bd15f61f273a24eb0501e724342704248ee3dbd70149fc0ad21d8a34276f87", mode: "644" },
     ]
@@ -686,6 +686,7 @@ module.exports = plugin.defineWindow((ctx) => {
   function cancelCapture() {
     logEvent("cancel-capture", { from: mode })
     armToken++
+    captureGen++
     resetCaptureFlags()
     hideRecToast()
     if (mode === "arming" || mode === "recording") sendRec("cancel")
@@ -693,17 +694,23 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function onSaved(path) {
-    logEvent("saved", { path })
-    if (mode !== "finishing" && mode !== "transcribing") {
+    const myGen = captureGen
+    logEvent("saved", { path, gen: myGen })
+    if (myGen !== captureGen || (mode !== "finishing" && mode !== "transcribing")) {
       log("unexpected saved event while mode =", mode, path)
-      logEvent("saved-unexpected", { mode, path })
+      logEvent("saved-unexpected", { mode, path, myGen, captureGen })
       return
     }
     setMode("transcribing")
     const multi = finishingMulti
+    armTranscribeWatchdog(myGen)
     try {
       const readyOk = await fileReady(path)
-      logEvent("file-ready", { readyOk })
+      logEvent("file-ready", { readyOk, gen: myGen })
+      if (myGen !== captureGen) {
+        logEvent("stale-recognition", { stage: "file-ready", myGen, captureGen })
+        return
+      }
       if (!readyOk) throw new Error(T("saveFailed"))
       const ts = Date.now()
       const debug = {
@@ -732,10 +739,14 @@ module.exports = plugin.defineWindow((ctx) => {
         text = await recognizeAuto(path, debug)
       }
       await writeDebug(debug)
-      logEvent("recognized", { chosen: debug.chosen, len: text.length, ms: debug.ms })
+      logEvent("recognized", { chosen: debug.chosen, len: text.length, ms: debug.ms, gen: myGen })
+      if (myGen !== captureGen) {
+        logEvent("stale-recognition", { stage: "after-transcribe", myGen, captureGen })
+        return
+      }
 
       const nowSession = currentSessionId()
-      logEvent("insert-check", { captureSessionId, current: nowSession })
+      logEvent("insert-check", { captureSessionId, current: nowSession, gen: myGen })
       if (captureSessionId && nowSession !== captureSessionId) {
         logEvent("insert-aborted-session-changed", { captureSessionId, current: nowSession })
         toastError(T("sessionChanged"))
@@ -748,7 +759,7 @@ module.exports = plugin.defineWindow((ctx) => {
       }
       if (text) {
         log("insert:", text)
-        logEvent("insert-begin", { len: text.length, submitMode })
+        logEvent("insert-begin", { len: text.length, submitMode, gen: myGen })
         let prevText = ""
         try {
           prevText = Composer.Text() || ""
@@ -758,6 +769,10 @@ module.exports = plugin.defineWindow((ctx) => {
         Composer.InsertText(text)
         Composer.Focus()
         await task.wait(0.12)
+        if (myGen !== captureGen) {
+          logEvent("stale-recognition", { stage: "after-insert", myGen, captureGen })
+          return
+        }
         if (submitMode === "insert") {
           logEvent("submit-mode-insert")
           Toast.Info(T("appTitle"), T("insertedEnter"))
@@ -770,14 +785,18 @@ module.exports = plugin.defineWindow((ctx) => {
         Toast.Info(T("appTitle"), T("nothingRecognized"))
       }
     } catch (e) {
-      logEvent("saved-error", { error: String(e && e.message ? e.message : e) })
+      logEvent("saved-error", { error: String(e && e.message ? e.message : e), gen: myGen })
       log("error:", String(e && e.message ? e.message : e))
       toastError(String(e && e.message ? e.message : e))
     } finally {
-      logEvent("saved-finish")
-      resetCaptureFlags()
-      setMode("idle")
-      void pruneRecordings()
+      if (myGen === captureGen) {
+        logEvent("saved-finish", { gen: myGen })
+        resetCaptureFlags()
+        setMode("idle")
+        void pruneRecordings()
+      } else {
+        logEvent("saved-stale-finish", { myGen, captureGen })
+      }
     }
   }
 
@@ -995,20 +1014,35 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
-  function armWatchdog() {
-    const wt = ++workToken
-    logEvent("watchdog-arm", { wt })
-    task.delay(12, () => {
-      if (workToken !== wt) return
-      if (mode === "finishing" || mode === "transcribing") {
-        logEvent("watchdog-fire", { wt })
-        log("watchdog: recognition stuck, resetting")
-        toastError("Распознавание зависло — сбрасываю")
+  function armFinishWatchdog(gen) {
+    logEvent("watchdog-arm", { gen, stage: "finishing" })
+    task.delay(6, () => {
+      if (disposed || captureGen !== gen) return
+      if (mode === "finishing") {
+        logEvent("watchdog-fire", { gen, stage: "finishing" })
+        log("watchdog: recorder did not save in time, resetting")
+        captureGen++
+        toastError(T("micNotResponding"))
         resetCaptureFlags()
         setMode("idle")
         try {
           if (recProc && recProc.Running()) recProc.Kill()
         } catch {}
+      }
+    })
+  }
+
+  function armTranscribeWatchdog(gen) {
+    logEvent("watchdog-arm", { gen, stage: "transcribing" })
+    task.delay(75, () => {
+      if (disposed || captureGen !== gen) return
+      if (mode === "transcribing") {
+        logEvent("watchdog-fire", { gen, stage: "transcribing" })
+        log("watchdog: recognition stuck, resetting")
+        captureGen++
+        toastError("Распознавание зависло — сбрасываю")
+        resetCaptureFlags()
+        setMode("idle")
       }
     })
   }
@@ -1037,9 +1071,10 @@ module.exports = plugin.defineWindow((ctx) => {
     if (pendingSubmit) cancelPendingSubmit("new-recording", false)
     stopSpeech()
     armToken++
+    captureGen++
     resetCaptureFlags()
     captureSessionId = currentSessionId()
-    logEvent("capture-session", { captureSessionId })
+    logEvent("capture-session", { captureSessionId, gen: captureGen })
     forceMulti = false
     setMode("arming")
     if (!sendRec("start")) {
@@ -1081,7 +1116,7 @@ module.exports = plugin.defineWindow((ctx) => {
     finishingMulti = forceMulti
     setMode("finishing")
     sendRec("stop")
-    armWatchdog()
+    armFinishWatchdog(captureGen)
   }
 
   function onPttCancel() {
@@ -1100,7 +1135,7 @@ module.exports = plugin.defineWindow((ctx) => {
         finishingMulti = forceMulti
         setMode("finishing")
         sendRec("stop")
-        armWatchdog()
+        armFinishWatchdog(captureGen)
       } else {
         cancelCapture()
       }
@@ -1123,9 +1158,10 @@ module.exports = plugin.defineWindow((ctx) => {
     if (pendingSubmit) cancelPendingSubmit("new-recording", false)
     stopSpeech()
     armToken++
+    captureGen++
     resetCaptureFlags()
     captureSessionId = currentSessionId()
-    logEvent("capture-session", { captureSessionId })
+    logEvent("capture-session", { captureSessionId, gen: captureGen })
     forceMulti = !!multi
     setMode("recording")
     if (!sendRec("start")) {

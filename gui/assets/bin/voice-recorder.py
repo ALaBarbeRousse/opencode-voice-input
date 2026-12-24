@@ -240,8 +240,13 @@ for raw in sys.stdin:
     cmd = raw.strip()
     if cmd == "start":
         if session is not None:
-            emit("error already-recording")
-            continue
+            # Прошлая сессия почему-то не была закрыта — отменяем и начинаем новую,
+            # чтобы рекордер не залипал в состоянии already-recording.
+            try:
+                session.stop(cancel=True)
+            except Exception:
+                pass
+            session = None
         session = Session()
         session.start()
     elif cmd == "stop":
