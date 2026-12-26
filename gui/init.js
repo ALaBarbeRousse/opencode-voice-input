@@ -93,6 +93,7 @@ module.exports = plugin.defineWindow((ctx) => {
       submitPending: "Отправка через {0} с — Esc отменяет",
       submitCancelled: "Отправка отменена — текст остался в композере",
       sessionChanged: "Сессия изменилась во время записи/распознавания — текст не вставлен, повторите диктовку",
+      silentRecording: "Микрофон не дал звук (тишина) — повторите запись",
       nothingRecognized: "Ничего не распознано",
       recordFailed: "Запись не удалась: {0}",
       recorderNotStarted: "Рекордер не запущен",
@@ -132,6 +133,7 @@ module.exports = plugin.defineWindow((ctx) => {
       submitPending: "Sending in {0} s — Esc cancels",
       submitCancelled: "Send cancelled — text stays in the composer",
       sessionChanged: "Session changed during recording/recognition — text not inserted, please dictate again",
+      silentRecording: "Microphone captured silence — please record again",
       nothingRecognized: "Nothing recognized",
       recordFailed: "Recording failed: {0}",
       recorderNotStarted: "Recorder is not running",
@@ -288,11 +290,11 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function ensureBaseAssets() {
-    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.6.2/gui/assets"
+    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.6.3/gui/assets"
     const items = [
       { dest: `${ROOT}/bin/transcribe-cli`, src: `${ASSETS}/bin/transcribe-cli`, url: `${RAW}/bin/transcribe-cli`, sha: "9abe5a2eb1ef63612c407194345183527677bba6f69bf2274db9e47c49751076", mode: "755" },
       { dest: `${ROOT}/bin/ptt-listener.py`, src: `${ASSETS}/bin/ptt-listener.py`, url: `${RAW}/bin/ptt-listener.py`, sha: "6c56afd40107b0b1b7faea5255b787dc0dbdc67bef8d3a7b3bab01e1d647f93a", mode: "644" },
-      { dest: `${ROOT}/bin/voice-recorder.py`, src: `${ASSETS}/bin/voice-recorder.py`, url: `${RAW}/bin/voice-recorder.py`, sha: "abebd1060675916039083ab3def36a8459a801822400579789bffaf9432abf5c", mode: "644" },
+      { dest: `${ROOT}/bin/voice-recorder.py`, src: `${ASSETS}/bin/voice-recorder.py`, url: `${RAW}/bin/voice-recorder.py`, sha: "39083a200a6c65eaa96f0752bd11f09ed493488a7eef4a111300dd8f44d504a2", mode: "644" },
       { dest: `${ROOT}/sounds/start.wav`, src: `${ASSETS}/sounds/start.wav`, url: `${RAW}/sounds/start.wav`, sha: "f36048517cbb40f172f17469c9d1482c4b83be44944a41938d82ba204e4c446a", mode: "644" },
       { dest: `${ROOT}/sounds/stop.wav`, src: `${ASSETS}/sounds/stop.wav`, url: `${RAW}/sounds/stop.wav`, sha: "c7bd15f61f273a24eb0501e724342704248ee3dbd70149fc0ad21d8a34276f87", mode: "644" },
     ]
@@ -961,11 +963,25 @@ module.exports = plugin.defineWindow((ctx) => {
     if (line === "cancelled") {
       return
     }
+    if (line.startsWith("silent")) {
+      logEvent("rec-silent", { line })
+      log("recorder: silent audio")
+      if (mode === "finishing" || mode === "transcribing" || mode === "recording" || mode === "arming") {
+        hideRecToast()
+        captureGen++
+        resetCaptureFlags()
+        setMode("idle")
+        toastError(T("silentRecording"))
+      }
+      return
+    }
     if (line.startsWith("error")) {
       logEvent("rec-error", { line })
       log("recorder error:", line)
       if (mode === "arming" || mode === "recording" || mode === "finishing") {
         hideRecToast()
+        captureGen++
+        if (mode === "arming" || mode === "recording") sendRec("cancel")
         resetCaptureFlags()
         setMode("idle")
         toastError(T("recordFailed", line.replace(/^error[- ]?/, "").slice(0, 140)))

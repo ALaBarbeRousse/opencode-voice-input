@@ -40,14 +40,30 @@ mic_match = os.environ.get("VOICE_MIC_MATCH", "")
 pa = pyaudio.PyAudio()
 dev_index = None
 dev_name = "default"
-want = mic_match.strip().lower()
+want = mic_match.strip()
+if not want:
+    # Берём имя текущего системного источника (PipeWire/Pulse) и открываем
+    # именно его, а не ALSA-овский "default": при переключении Bluetooth-профиля
+    # это надёжнее и не даёт молчаливых нулевых потоков.
+    try:
+        r = subprocess.run(
+            ["pactl", "get-default-source"],
+            capture_output=True, text=True, timeout=2,
+        )
+        if r.returncode == 0:
+            want = r.stdout.strip()
+    except Exception:
+        pass
 if want:
     try:
         for i in range(pa.get_device_count()):
             d = pa.get_device_info_by_index(i)
-            if d.get("maxInputChannels", 0) > 0 and want in str(d.get("name", "")).lower():
+            name = str(d.get("name", ""))
+            if d.get("maxInputChannels", 0) > 0 and (
+                name == want or want.lower() in name.lower()
+            ):
                 dev_index = i
-                dev_name = d.get("name")
+                dev_name = name
                 break
     except Exception:
         pass
@@ -228,7 +244,10 @@ class Session:
                     w.setsampwidth(2)
                     w.setframerate(RATE)
                     w.writeframes(data)
-                emit("saved " + path)
+                if not data or not any(data):
+                    emit("silent " + path)
+                else:
+                    emit("saved " + path)
             except Exception as e:
                 emit("error " + str(e).replace("\n", " "))
         if stream is not None:
