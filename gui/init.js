@@ -91,6 +91,7 @@ module.exports = plugin.defineWindow((ctx) => {
       noComposer: "Нет активного поля ввода (откройте сессию или черновик)",
       insertedEnter: "Текст вставлен — нажмите Enter",
       submitPending: "Отправка через {0} с — Esc отменяет",
+      submitPendingQueue: "В очередь через {0} с — Esc отменяет",
       submitCancelled: "Отправка отменена — текст остался в композере",
       sessionChanged: "Сессия изменилась во время записи/распознавания — текст не вставлен, повторите диктовку",
       silentRecording: "Микрофон не дал звук (тишина) — повторите запись",
@@ -131,6 +132,7 @@ module.exports = plugin.defineWindow((ctx) => {
       noComposer: "No active composer (open a session or draft)",
       insertedEnter: "Text inserted — press Enter",
       submitPending: "Sending in {0} s — Esc cancels",
+      submitPendingQueue: "Queueing in {0} s — Esc cancels",
       submitCancelled: "Send cancelled — text stays in the composer",
       sessionChanged: "Session changed during recording/recognition — text not inserted, please dictate again",
       silentRecording: "Microphone captured silence — please record again",
@@ -182,6 +184,7 @@ module.exports = plugin.defineWindow((ctx) => {
   let captureReady = false
   let routeReady = false
   let finishingMulti = false
+  let finishingQueue = false
   let recProc = null
   let recBuf = ""
   let captureGen = 0
@@ -290,10 +293,10 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function ensureBaseAssets() {
-    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.6.4/gui/assets"
+    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.7.0/gui/assets"
     const items = [
       { dest: `${ROOT}/bin/transcribe-cli`, src: `${ASSETS}/bin/transcribe-cli`, url: `${RAW}/bin/transcribe-cli`, sha: "9abe5a2eb1ef63612c407194345183527677bba6f69bf2274db9e47c49751076", mode: "755" },
-      { dest: `${ROOT}/bin/ptt-listener.py`, src: `${ASSETS}/bin/ptt-listener.py`, url: `${RAW}/bin/ptt-listener.py`, sha: "6c56afd40107b0b1b7faea5255b787dc0dbdc67bef8d3a7b3bab01e1d647f93a", mode: "644" },
+      { dest: `${ROOT}/bin/ptt-listener.py`, src: `${ASSETS}/bin/ptt-listener.py`, url: `${RAW}/bin/ptt-listener.py`, sha: "3f32ca3f7f9893062fa3cb5b513e91684470f0799519969274b968495c56f082", mode: "644" },
       { dest: `${ROOT}/bin/voice-recorder.py`, src: `${ASSETS}/bin/voice-recorder.py`, url: `${RAW}/bin/voice-recorder.py`, sha: "98f5d6475cec5e4a6ac147012f8ebe4d01936476d7590dc41415c65976763851", mode: "644" },
       { dest: `${ROOT}/sounds/start.wav`, src: `${ASSETS}/sounds/start.wav`, url: `${RAW}/sounds/start.wav`, sha: "f36048517cbb40f172f17469c9d1482c4b83be44944a41938d82ba204e4c446a", mode: "644" },
       { dest: `${ROOT}/sounds/stop.wav`, src: `${ASSETS}/sounds/stop.wav`, url: `${RAW}/sounds/stop.wav`, sha: "c7bd15f61f273a24eb0501e724342704248ee3dbd70149fc0ad21d8a34276f87", mode: "644" },
@@ -682,6 +685,7 @@ module.exports = plugin.defineWindow((ctx) => {
     captureReady = false
     routeReady = false
     finishingMulti = false
+    finishingQueue = false
     captureSessionId = ""
   }
 
@@ -705,6 +709,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     setMode("transcribing")
     const multi = finishingMulti
+    const queue = finishingQueue
     armTranscribeWatchdog(myGen)
     try {
       const readyOk = await fileReady(path)
@@ -775,13 +780,21 @@ module.exports = plugin.defineWindow((ctx) => {
           logEvent("stale-recognition", { stage: "after-insert", myGen, captureGen })
           return
         }
-        if (submitMode === "insert") {
+        if (submitMode === "insert" && !queue) {
           logEvent("submit-mode-insert")
           Toast.Info(T("appTitle"), T("insertedEnter"))
-        } else if (submitMode === "confirm") {
-          scheduleConfirmSubmit(text, prevText, targetSession)
+        } else if (submitMode === "confirm" && !queue) {
+          scheduleConfirmSubmit(text, prevText, targetSession, false)
+        } else if (queue) {
+          // Явный режим очереди (отпущена только правая Ctrl): уважаем confirm-задержку,
+          // но отправляем через Ctrl+Enter (prompt.queue).
+          if (submitMode === "confirm" || submitMode === "auto") {
+            scheduleConfirmSubmit(text, prevText, targetSession, true)
+          } else {
+            await doSubmit(text, "queue", targetSession, true)
+          }
         } else {
-          await doSubmit(text, "auto", targetSession)
+          await doSubmit(text, "auto", targetSession, false)
         }
       } else {
         Toast.Info(T("appTitle"), T("nothingRecognized"))
@@ -836,16 +849,16 @@ module.exports = plugin.defineWindow((ctx) => {
     } catch {}
   }
 
-  function scheduleConfirmSubmit(text, prevText, targetSession) {
+  function scheduleConfirmSubmit(text, prevText, targetSession, queue) {
     cancelPendingSubmit("superseded", false)
     const seconds = (confirmDelayMs / 1000).toFixed(1).replace(/\.0$/, "")
-    const p = { prevText, text, toast: null, timer: null, targetSession }
+    const p = { prevText, text, toast: null, timer: null, targetSession, queue: !!queue }
     pendingSubmit = p
-    logEvent("submit-pending", { delayMs: confirmDelayMs, targetSession })
+    logEvent("submit-pending", { delayMs: confirmDelayMs, targetSession, queue: !!queue })
     try {
       p.toast = Toast.Show({
         title: T("appTitle"),
-        description: T("submitPending", seconds),
+        description: T(queue ? "submitPendingQueue" : "submitPending", seconds),
         duration: Math.ceil(confirmDelayMs / 1000) + 3,
       })
     } catch {}
@@ -864,11 +877,11 @@ module.exports = plugin.defineWindow((ctx) => {
         } catch {}
         return
       }
-      void doSubmit(text, "confirm", p.targetSession)
+      void doSubmit(text, p.queue ? "confirm-queue" : "confirm", p.targetSession, p.queue)
     })
   }
 
-  async function doSubmit(text, source, targetSession) {
+  async function doSubmit(text, source, targetSession, queue) {
     let after = ""
     try {
       after = Composer.Text() || ""
@@ -895,17 +908,18 @@ module.exports = plugin.defineWindow((ctx) => {
       return
     }
     try {
-      logEvent("ydotool-begin", { source, targetSession, focused: (() => { try { return Composer.Focused() } catch { return null } })() })
+      const isQueue = !!queue
+      logEvent("ydotool-begin", { source, targetSession, queue: isQueue, focused: (() => { try { return Composer.Focused() } catch { return null } })() })
       const r = await Process.RunAsync({
         program: "/usr/bin/ydotool",
-        args: ["key", "28:1", "28:0"],
+        args: isQueue ? ["key", "29:1", "28:1", "28:0", "29:0"] : ["key", "28:1", "28:0"],
         timeout: 5,
       })
       await task.wait(0.2)
       try {
         after = Composer.Text() || ""
       } catch {}
-      logEvent("ydotool-end", { ok: r.ok, code: r.code, afterLen: after.length })
+      logEvent("ydotool-end", { ok: r.ok, code: r.code, afterLen: after.length, queue: isQueue })
       try {
         await App.WriteDataFileAsync(
           "last-send.json",
@@ -914,6 +928,7 @@ module.exports = plugin.defineWindow((ctx) => {
               ts: new Date().toISOString(),
               textLen: text.length,
               submitMode: source,
+              queue: isQueue,
               send: { ok: r.ok, code: r.code, stderr: (r.stderr || "").slice(0, 200), error: r.error },
               afterLen: after.length,
               after: after.slice(0, 200),
@@ -1120,8 +1135,8 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
-  async function onPttStop() {
-    logEvent("ptt-stop", { from: mode })
+  async function onPttStop(queue) {
+    logEvent("ptt-stop", { from: mode, queue: !!queue })
     if (mode === "arming") {
       cancelCapture()
       return
@@ -1130,6 +1145,7 @@ module.exports = plugin.defineWindow((ctx) => {
     playCue("stop")
     hideRecToast()
     finishingMulti = forceMulti
+    finishingQueue = !!queue
     setMode("finishing")
     sendRec("stop")
     armFinishWatchdog(captureGen)
@@ -1149,6 +1165,7 @@ module.exports = plugin.defineWindow((ctx) => {
         playCue("stop")
         hideRecToast()
         finishingMulti = forceMulti
+        finishingQueue = false
         setMode("finishing")
         sendRec("stop")
         armFinishWatchdog(captureGen)
@@ -1261,7 +1278,8 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     if (line === "down") void onPttDown()
     else if (line === "start") onPttStart()
-    else if (line === "stop") void onPttStop()
+    else if (line === "stop") void onPttStop(false)
+    else if (line === "stop-queue") void onPttStop(true)
     else if (line === "cancel") onPttCancel()
   }
 

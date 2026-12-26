@@ -148,7 +148,15 @@ def main() -> None:
                         elif state == "active":
                             state = "idle"
                             since = None
-                            emit("stop")
+                            # Отпущена только правая Ctrl, а левая ещё удерживается —
+                            # это режим «в очередь». Иначе — обычная отправка.
+                            if (
+                                code == ecodes.KEY_RIGHTCTRL
+                                and ecodes.KEY_LEFTCTRL in pressed
+                            ):
+                                emit("stop-queue")
+                            else:
+                                emit("stop")
                         blocked = False
 
         chord, other = chord_state()
@@ -168,7 +176,10 @@ def main() -> None:
             emit("down")
         elif state == "active" and not chord:
             state = "idle"
-            emit("stop")
+            if ecodes.KEY_LEFTCTRL in pressed and ecodes.KEY_RIGHTCTRL not in pressed:
+                emit("stop-queue")
+            else:
+                emit("stop")
         elif not chord:
             blocked = False
 

@@ -77,6 +77,7 @@ Or pass options:
 - **Left Ctrl + right Ctrl** (hold ≥ 0.3 s): start cue, recording, release either key → stop cue → recognition → submit.
 - Pressing/releasing another key while holding (e.g. `Ctrl+Alt+T`), or releasing before confirmation, cancels the recording without sending.
 - **Click the `🎤 Voice` pill** — same as the hotkey, by mouse.
+- **Queue:** if after speaking you release **only the right Ctrl** while still holding the left one, the message is queued (`Ctrl+Enter`, prompt.queue) — with the same 1 s confirmation window and Esc cancel; releasing the left Ctrl (or both) performs a normal send.
 - **Submit mode (`submitMode`):** `"confirm"` (default — insert, then submit after `confirmDelayMs` = 1000 ms, Esc cancels), `"auto"` (submit immediately), `"insert"` (insert only, no submit). If you switch to another session or window during confirmation, the submit is cancelled.
 - Palette command **"Voice input: Parakeet (multilingual)"** — records and recognizes with Parakeet instead of auto-selection.
 - Works only while the OpenCode window is focused; losing focus cancels the recording.
