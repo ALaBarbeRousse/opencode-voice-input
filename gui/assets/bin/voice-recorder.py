@@ -82,6 +82,72 @@ def emit(line):
 
 emit(f"device {dev_index} {dev_name}")
 
+# --- Управление профилем Bluetooth-карты (A2DP <-> HFP) ---
+# Автоматическое переключение при открытии микрофона занимает ~1.5 c;
+# явный pactl set-card-profile переключает за ~0.15 c.
+bluez_card = None
+try:
+    src_name = want if want else (dev_name or "")
+    # dev_name для дефолтного bluez-источника выглядит как
+    # "bluez_input.70:99:1C:91:26:78"
+    if src_name.startswith("bluez_input."):
+        mac = src_name[len("bluez_input."):]
+        bluez_card = "bluez_card." + mac.replace(":", "_")
+except Exception:
+    bluez_card = None
+
+_env_c = dict(os.environ, LC_ALL="C")
+_restore_lock = threading.Lock()
+_restore_timer = None
+
+
+def get_card_profile(card):
+    try:
+        out = subprocess.run(
+            ["pactl", "list", "cards"],
+            capture_output=True, text=True, timeout=3, env=_env_c,
+        ).stdout
+    except Exception:
+        return None
+    in_card = False
+    for line in out.splitlines():
+        if "Name: bluez_card" in line and card in line:
+            in_card = True
+        elif in_card and "Active Profile:" in line:
+            return line.split(":", 1)[1].strip()
+    return None
+
+
+def set_card_profile(card, profile):
+    try:
+        subprocess.run(
+            ["pactl", "set-card-profile", card, profile],
+            capture_output=True, text=True, timeout=3, env=_env_c,
+        )
+    except Exception:
+        pass
+
+
+def cancel_pending_restore():
+    global _restore_timer
+    with _restore_lock:
+        if _restore_timer is not None:
+            _restore_timer.cancel()
+            _restore_timer = None
+
+
+def schedule_restore(prev_profile, delay=0.6):
+    global _restore_timer
+    if not bluez_card or not prev_profile:
+        return
+    with _restore_lock:
+        if _restore_timer is not None:
+            _restore_timer.cancel()
+        t = threading.Timer(delay, lambda: set_card_profile(bluez_card, prev_profile))
+        t.daemon = True
+        _restore_timer = t
+        t.start()
+
 
 class Session:
     def __init__(self):
@@ -94,15 +160,25 @@ class Session:
         self.stream = None
         self.route_thread_started = False
         self.open_done = threading.Event()
+        self.prev_profile = None
 
     def watch_route(self):
-        try:
-            env = dict(os.environ, LC_ALL="C")
-            cur = subprocess.run(
-                ["pactl", "list", "cards"],
-                capture_output=True, text=True, timeout=3, env=env,
-            ).stdout
-            active = ""
+        """Дождаться, пока PipeWire переключит Bluetooth-гарнитуру в профиль
+        с микрофоном (событие pactl subscribe + проверка активного профиля),
+        и послать "route-ready"."""
+        env = dict(os.environ, LC_ALL="C")
+
+        def active_bluez_profile():
+            # None — Bluetooth-карты нет (проводной/встроенный микрофон):
+            # переключать ничего не нужно.
+            try:
+                cur = subprocess.run(
+                    ["pactl", "list", "cards"],
+                    capture_output=True, text=True, timeout=3, env=env,
+                ).stdout
+            except Exception:
+                return None
+            active = None
             in_card = False
             for line in cur.splitlines():
                 if "Name: bluez_card" in line:
@@ -110,7 +186,13 @@ class Session:
                 elif in_card and "Active Profile:" in line:
                     active = line.split(":", 1)[1].strip().lower()
                     break
-            if "headset" in active:
+            if not in_card:
+                return None
+            return active or ""
+
+        try:
+            prof = active_bluez_profile()
+            if prof is None or "headset" in prof:
                 emit("route-ready")
                 return
             sub = subprocess.Popen(
@@ -122,16 +204,21 @@ class Session:
                 env=env,
             )
             deadline = time.time() + 2.0
+            next_poll = 0.0
             try:
                 while time.time() < deadline and not self.stop_ev.is_set():
                     r, _, _ = select.select([sub.stdout], [], [], 0.1)
-                    if not r:
-                        continue
-                    line = sub.stdout.readline()
-                    if not line:
-                        break
-                    if "on sink" in line or "on card" in line:
-                        break
+                    if r:
+                        line = sub.stdout.readline()
+                        if line and ("on sink" in line or "on card" in line):
+                            # Проверяем, что профиль действительно стал headset
+                            if "headset" in (active_bluez_profile() or ""):
+                                break
+                    now = time.time()
+                    if now >= next_poll:
+                        next_poll = now + 0.15
+                        if "headset" in (active_bluez_profile() or ""):
+                            break
             finally:
                 try:
                     sub.terminate()
@@ -158,6 +245,12 @@ class Session:
 
     def _open_worker(self):
         try:
+            if bluez_card:
+                cur = get_card_profile(bluez_card)
+                if cur and "headset" not in cur.lower():
+                    self.prev_profile = cur
+                    set_card_profile(bluez_card, "headset-head-unit-cvsd")
+                    time.sleep(0.05)
             st = pa.open(
                 format=pyaudio.paInt16,
                 channels=CHANNELS,
@@ -180,6 +273,7 @@ class Session:
                 emit("error " + str(e).replace("\n", " "))
 
     def start(self):
+        cancel_pending_restore()
         threading.Thread(target=self._open_worker, daemon=True).start()
 
     @staticmethod
@@ -252,6 +346,8 @@ class Session:
                 emit("error " + str(e).replace("\n", " "))
         if stream is not None:
             self._close_async(stream)
+        if self.prev_profile:
+            schedule_restore(self.prev_profile)
 
 
 session = None
@@ -280,6 +376,7 @@ for raw in sys.stdin:
         if session is not None:
             session.stop(cancel=True)
             session = None
+        cancel_pending_restore()
         break
 
 try:
