@@ -106,7 +106,7 @@ module.exports = plugin.defineWindow((ctx) => {
       pillTranscribing: "🎤 распознавание{0}",
       pillHold: "🎤 удержание",
       titleHold: "Удержание: нажмите отпущенный Ctrl для продолжения или отпустите удерживаемый Ctrl для завершения",
-      holdLeftHint: "Удержание: правый Ctrl — новое предложение; отпустите левый Ctrl — в очередь",
+      holdLeftHint: "Удержание: правый Ctrl — новое предложение; отпустите левый Ctrl — текст останется в композере",
       holdRightHint: "Удержание: левый Ctrl — новый абзац; отпустите правый Ctrl — отправить",
       titleRecording: "Идёт запись (левый Ctrl + правый Ctrl); отпустите клавишу или нажмите",
       titleTranscribing: "Распознавание текста",
@@ -152,7 +152,7 @@ module.exports = plugin.defineWindow((ctx) => {
       pillTranscribing: "🎤 recognizing{0}",
       pillHold: "🎤 hold",
       titleHold: "Hold: press the released Ctrl to continue, or release the held Ctrl to finish",
-      holdLeftHint: "Hold: press right Ctrl for a new sentence; release left Ctrl to queue",
+      holdLeftHint: "Hold: press right Ctrl for a new sentence; release left Ctrl to keep text in the composer",
       holdRightHint: "Hold: press left Ctrl for a new paragraph; release right Ctrl to send",
       titleRecording: "Recording (left Ctrl + right Ctrl); release a key or click",
       titleTranscribing: "Speech recognition",
@@ -195,7 +195,7 @@ module.exports = plugin.defineWindow((ctx) => {
   let routeReady = false
   let finishingMulti = false
   let finishingSide = null // "right" | "left" | null: какая Ctrl была отпущена первой
-  let pendingFinal = null // "queue" | "send" | null: вторая Ctrl отпущена во время распознавания
+  let pendingFinal = null // "leave" | "send" | null: вторая Ctrl отпущена во время распознавания
   let segmentKind = "normal" // "normal" | "sentence" | "paragraph"
   let holdSessionId = ""
   let holdMulti = false
@@ -309,7 +309,7 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function ensureBaseAssets() {
-    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.8.3/gui/assets"
+    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.8.4/gui/assets"
     const items = [
       { dest: `${ROOT}/bin/transcribe-cli`, src: `${ASSETS}/bin/transcribe-cli`, url: `${RAW}/bin/transcribe-cli`, sha: "9abe5a2eb1ef63612c407194345183527677bba6f69bf2274db9e47c49751076", mode: "755" },
       { dest: `${ROOT}/bin/ptt-listener.py`, src: `${ASSETS}/bin/ptt-listener.py`, url: `${RAW}/bin/ptt-listener.py`, sha: "eb1cf5bc9f8fc6d4b98b4d1df1717e3bcc931e0c2e98b144417b2c740b96e056", mode: "644" },
@@ -795,14 +795,14 @@ module.exports = plugin.defineWindow((ctx) => {
       }
       if (text) {
         log("insert:", text)
-        logEvent("insert-begin", { len: text.length, submitMode, gen: myGen, kind, side, overrideAction })
+        logEvent("insert-begin", { len: text.length, submitMode, gen: myGen, segKind: kind, side, overrideAction })
         let existing = ""
         try {
           existing = Composer.Text() || ""
         } catch {}
         const prevText = existing
         const targetSession = currentSessionId()
-        logEvent("insert-target", { targetSession, submitMode, kind })
+        logEvent("insert-target", { targetSession, submitMode, segKind: kind })
         let sep = ""
         if (existing.length > 0) {
           if (kind === "sentence") sep = /\s$/.test(existing) ? "" : " "
@@ -820,8 +820,15 @@ module.exports = plugin.defineWindow((ctx) => {
           logEvent("stale-recognition", { stage: "after-insert", myGen, captureGen })
           return
         }
-        if (overrideAction === "queue" || overrideAction === "send") {
-          await finalizeExplicit(text, targetSession, overrideAction)
+        // Перечитываем pendingFinal после вставки: вторая Ctrl могла быть
+        // отпущена уже во время ожидания вставки (0.12 c).
+        const finalAction = pendingFinal || overrideAction
+        logEvent("insert-action", { finalAction, side, segKind: kind })
+        if (finalAction === "leave") {
+          logEvent("leave-in-composer", { targetSession, side })
+          showTimedToast("info", T("appTitle"), T("insertedEnter"))
+        } else if (finalAction === "queue" || finalAction === "send") {
+          await finalizeExplicit(text, targetSession, finalAction)
         } else if (side === "right") {
           enterHold("left", targetSession, multi)
         } else if (side === "left") {
@@ -902,6 +909,11 @@ module.exports = plugin.defineWindow((ctx) => {
     holdMulti = false
     setMode("idle")
     if (!txt.trim()) return
+    if (action === "leave") {
+      logEvent("hold-leave-composer", { len: txt.length, targetSession })
+      showTimedToast("info", T("appTitle"), T("insertedEnter"))
+      return
+    }
     if (submitMode === "confirm") {
       scheduleConfirmSubmit(txt, "", targetSession, action === "queue")
     } else {
@@ -912,7 +924,7 @@ module.exports = plugin.defineWindow((ctx) => {
   function handleCtrlUp(side) {
     logEvent("ctrl-up", { side, from: mode, finishingSide, pendingFinal })
     if (mode === "hold-left" && side === "left") {
-      finalizeDraft("queue")
+      finalizeDraft("leave")
       return
     }
     if (mode === "hold-right" && side === "right") {
@@ -921,8 +933,8 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     if (mode === "finishing" || mode === "transcribing") {
       if (finishingSide === "right" && side === "left") {
-        pendingFinal = "queue"
-        logEvent("pending-final", { action: "queue" })
+        pendingFinal = "leave"
+        logEvent("pending-final", { action: "leave" })
       } else if (finishingSide === "left" && side === "right") {
         pendingFinal = "send"
         logEvent("pending-final", { action: "send" })

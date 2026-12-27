@@ -78,10 +78,10 @@ Or pass options:
 - Pressing/releasing another key while holding (e.g. `Ctrl+Alt+T`), or releasing before confirmation, cancels the recording without sending.
 - **Click the `🎤 Voice` pill** — same as the hotkey, by mouse.
 - **Hold scenarios:**
-  - release **right Ctrl** (left held) → recognition; if left is still held — **hold** mode: pressing right Ctrl records the next phrase and appends it as a **new sentence**; releasing left Ctrl during recognition (or while holding) sends the accumulated draft to the **queue** (`Alt+Enter`);
+  - release **right Ctrl** (left held) → recognition; if left is still held — **hold** mode: pressing right Ctrl records the next phrase and appends it as a **new sentence**; releasing left Ctrl during recognition (or while holding) **keeps the accumulated draft in the composer** without automatic submit (send it manually);
   - release **left Ctrl** (right held) → recognition; if right is still held — **hold** mode: pressing left Ctrl records the next phrase and appends it as a **new paragraph**; releasing right Ctrl (during recognition or while holding) **sends** the message (normal Enter);
   - pressing both Ctrl again when the composer already has text appends the recognized phrase as a **new paragraph**;
-  - with `submitMode: "confirm"` the final send/queue also goes through the 1 s confirmation window with Esc cancel.
+  - with `submitMode: "confirm"` the hold-right send also goes through the 1 s confirmation window with Esc cancel.
   - if no audio arrives from the microphone within 4 s (e.g. a wedged Bluetooth SCO transport), the plugin restarts the recorder and, for `bluez_input.*`, reconnects the headset via `bluetoothctl` before continuing.
 - **Submit mode (`submitMode`):** `"confirm"` (default — insert, then submit after `confirmDelayMs` = 1000 ms, Esc cancels), `"auto"` (submit immediately), `"insert"` (insert only, no submit). If you switch to another session or window during confirmation, the submit is cancelled.
 - Palette command **"Voice input: Parakeet (multilingual)"** — records and recognizes with Parakeet instead of auto-selection.
