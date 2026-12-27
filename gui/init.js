@@ -910,9 +910,12 @@ module.exports = plugin.defineWindow((ctx) => {
     try {
       const isQueue = !!queue
       logEvent("ydotool-begin", { source, targetSession, queue: isQueue, focused: (() => { try { return Composer.Focused() } catch { return null } })() })
+      // В OpenCode Desktop «в очередь» — это Alt+Enter (prompt.submit.first /
+      // SubmitMode::QueueFirst), а Ctrl+Enter (SubmitAlternate) лишь
+      // переключает обычный способ доставки.
       const r = await Process.RunAsync({
         program: "/usr/bin/ydotool",
-        args: isQueue ? ["key", "29:1", "28:1", "28:0", "29:0"] : ["key", "28:1", "28:0"],
+        args: isQueue ? ["key", "56:1", "28:1", "28:0", "56:0"] : ["key", "28:1", "28:0"],
         timeout: 5,
       })
       await task.wait(0.2)
