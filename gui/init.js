@@ -294,7 +294,7 @@ module.exports = plugin.defineWindow((ctx) => {
       recToast = Toast.Show({
         title: T("toastRec"),
         description,
-        duration: 30,
+        duration: TOAST_SECONDS,
       })
     } catch {}
   }
@@ -309,7 +309,7 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function ensureBaseAssets() {
-    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.8.2/gui/assets"
+    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.8.3/gui/assets"
     const items = [
       { dest: `${ROOT}/bin/transcribe-cli`, src: `${ASSETS}/bin/transcribe-cli`, url: `${RAW}/bin/transcribe-cli`, sha: "9abe5a2eb1ef63612c407194345183527677bba6f69bf2274db9e47c49751076", mode: "755" },
       { dest: `${ROOT}/bin/ptt-listener.py`, src: `${ASSETS}/bin/ptt-listener.py`, url: `${RAW}/bin/ptt-listener.py`, sha: "eb1cf5bc9f8fc6d4b98b4d1df1717e3bcc931e0c2e98b144417b2c740b96e056", mode: "644" },
@@ -397,9 +397,7 @@ module.exports = plugin.defineWindow((ctx) => {
       try {
         if (toast) toast.Dismiss()
       } catch {}
-      try {
-        Toast.Success(T("modelLoaded"), d.label)
-      } catch {}
+      showTimedToast("success", T("modelLoaded"), d.label)
       log("model downloaded:", key)
     } catch (e) {
       try {
@@ -409,9 +407,7 @@ module.exports = plugin.defineWindow((ctx) => {
         await Process.RunAsync({ program: "/bin/rm", args: ["-f", part], timeout: 5 })
       } catch {}
       log("model download failed:", key, String(e && e.message ? e.message : e))
-      try {
-        Toast.Error(T("modelLoadFailed"), `${d.label}: ${String(e && e.message ? e.message : e)}`)
-      } catch {}
+      showTimedToast("error", T("modelLoadFailed"), `${d.label}: ${String(e && e.message ? e.message : e)}`)
     }
   }
 
@@ -471,10 +467,23 @@ module.exports = plugin.defineWindow((ctx) => {
     } catch {}
   }
 
-  function toastError(description) {
+  const TOAST_SECONDS = 15
+
+  // Все информационные/ошибочные всплывашки плагина живут 15 секунд и
+  // растворяются сами (Toast.Show с duration; Toast.Info/Error могут
+  // висеть дольше/до клика).
+  function showTimedToast(variant, title, description) {
     try {
-      Toast.Error(T("appTitle"), description)
-    } catch {}
+      const spec = { title, description, duration: TOAST_SECONDS }
+      if (variant === "error" || variant === "success") spec.variant = variant
+      return Toast.Show(spec)
+    } catch {
+      return null
+    }
+  }
+
+  function toastError(description) {
+    showTimedToast("error", T("appTitle"), description)
   }
 
   // ---------- Речь ассистента (TTS) ----------
@@ -819,7 +828,7 @@ module.exports = plugin.defineWindow((ctx) => {
           enterHold("right", targetSession, multi)
         } else if (submitMode === "insert") {
           logEvent("submit-mode-insert")
-          Toast.Info(T("appTitle"), T("insertedEnter"))
+          showTimedToast("info", T("appTitle"), T("insertedEnter"))
         } else if (submitMode === "confirm") {
           scheduleConfirmSubmit(text, prevText, targetSession, false)
         } else {
@@ -827,7 +836,7 @@ module.exports = plugin.defineWindow((ctx) => {
         }
       } else {
         logEvent("nothing-recognized", { side, overrideAction })
-        Toast.Info(T("appTitle"), T("nothingRecognized"))
+        showTimedToast("info", T("appTitle"), T("nothingRecognized"))
       }
     } catch (e) {
       logEvent("saved-error", { error: String(e && e.message ? e.message : e), gen: myGen })
@@ -860,13 +869,7 @@ module.exports = plugin.defineWindow((ctx) => {
     holdMulti = !!multi
     logEvent("enter-hold", { side, targetSession })
     setMode(side === "left" ? "hold-left" : "hold-right")
-    try {
-      Toast.Show({
-        title: T("appTitle"),
-        description: T(side === "left" ? "holdLeftHint" : "holdRightHint"),
-        duration: 7,
-      })
-    } catch {}
+    showTimedToast("info", T("appTitle"), T(side === "left" ? "holdLeftHint" : "holdRightHint"))
   }
 
   function cancelHold(reason) {
@@ -953,7 +956,7 @@ module.exports = plugin.defineWindow((ctx) => {
     logEvent("submit-cancelled", { reason })
     if (showToast !== false) {
       try {
-        Toast.Info(T("appTitle"), T("submitCancelled"))
+        showTimedToast("info", T("appTitle"), T("submitCancelled"))
       } catch {}
     }
     try {
@@ -971,7 +974,7 @@ module.exports = plugin.defineWindow((ctx) => {
       p.toast = Toast.Show({
         title: T("appTitle"),
         description: T(queue ? "submitPendingQueue" : "submitPending", seconds),
-        duration: Math.ceil(confirmDelayMs / 1000) + 3,
+        duration: TOAST_SECONDS,
       })
     } catch {}
     p.timer = task.delay(confirmDelayMs / 1000, () => {
@@ -985,7 +988,7 @@ module.exports = plugin.defineWindow((ctx) => {
       if (p.targetSession && currentSessionId() !== p.targetSession) {
         logEvent("submit-cancelled", { reason: "session-changed", targetSession: p.targetSession, current: currentSessionId() })
         try {
-          Toast.Info(T("appTitle"), T("submitCancelled"))
+          showTimedToast("info", T("appTitle"), T("submitCancelled"))
         } catch {}
         return
       }
@@ -1005,7 +1008,7 @@ module.exports = plugin.defineWindow((ctx) => {
     if (targetSession && currentSessionId() !== targetSession) {
       logEvent("submit-skipped", { source, reason: "session-changed", targetSession, current: currentSessionId() })
       try {
-        Toast.Info(T("appTitle"), T("submitCancelled"))
+        showTimedToast("info", T("appTitle"), T("submitCancelled"))
       } catch {}
       return
     }
@@ -1059,7 +1062,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     if (after.trim().length > 0) {
       log("not submitted; left in composer")
-      Toast.Info(T("appTitle"), T("insertedEnter"))
+      showTimedToast("info", T("appTitle"), T("insertedEnter"))
     }
   }
 
