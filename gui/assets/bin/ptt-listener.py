@@ -139,6 +139,10 @@ def main() -> None:
                         emit("down")
                 elif ev.value == 0:  # release
                     pressed.discard(code)
+                    if code == ecodes.KEY_LEFTCTRL:
+                        emit("ctrl-left-up")
+                    elif code == ecodes.KEY_RIGHTCTRL:
+                        emit("ctrl-right-up")
                     chord, other = chord_state()
                     if not chord:
                         if state == "pending":
@@ -148,13 +152,12 @@ def main() -> None:
                         elif state == "active":
                             state = "idle"
                             since = None
-                            # Отпущена только правая Ctrl, а левая ещё удерживается —
-                            # это режим «в очередь». Иначе — обычная отправка.
-                            if (
-                                code == ecodes.KEY_RIGHTCTRL
-                                and ecodes.KEY_LEFTCTRL in pressed
-                            ):
-                                emit("stop-queue")
+                            # stop-r: отпущена правая, левая ещё удерживается
+                            # stop-l: отпущена левая, правая ещё удерживается
+                            if ecodes.KEY_LEFTCTRL in pressed and ecodes.KEY_RIGHTCTRL not in pressed:
+                                emit("stop-r")
+                            elif ecodes.KEY_RIGHTCTRL in pressed and ecodes.KEY_LEFTCTRL not in pressed:
+                                emit("stop-l")
                             else:
                                 emit("stop")
                         blocked = False
@@ -177,7 +180,9 @@ def main() -> None:
         elif state == "active" and not chord:
             state = "idle"
             if ecodes.KEY_LEFTCTRL in pressed and ecodes.KEY_RIGHTCTRL not in pressed:
-                emit("stop-queue")
+                emit("stop-r")
+            elif ecodes.KEY_RIGHTCTRL in pressed and ecodes.KEY_LEFTCTRL not in pressed:
+                emit("stop-l")
             else:
                 emit("stop")
         elif not chord:

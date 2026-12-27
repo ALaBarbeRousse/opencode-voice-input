@@ -103,6 +103,10 @@ module.exports = plugin.defineWindow((ctx) => {
       openSession: "Откройте сессию или черновик",
       pillRecording: "🎤 запись{0}",
       pillTranscribing: "🎤 распознавание{0}",
+      pillHold: "🎤 удержание",
+      titleHold: "Удержание: нажмите отпущенный Ctrl для продолжения или отпустите удерживаемый Ctrl для завершения",
+      holdLeftHint: "Удержание: правый Ctrl — новое предложение; отпустите левый Ctrl — в очередь",
+      holdRightHint: "Удержание: левый Ctrl — новый абзац; отпустите правый Ctrl — отправить",
       titleRecording: "Идёт запись (левый Ctrl + правый Ctrl); отпустите клавишу или нажмите",
       titleTranscribing: "Распознавание текста",
       pillIdle: "🎤 Голос",
@@ -144,6 +148,10 @@ module.exports = plugin.defineWindow((ctx) => {
       openSession: "Open a session or draft",
       pillRecording: "🎤 recording{0}",
       pillTranscribing: "🎤 recognizing{0}",
+      pillHold: "🎤 hold",
+      titleHold: "Hold: press the released Ctrl to continue, or release the held Ctrl to finish",
+      holdLeftHint: "Hold: press right Ctrl for a new sentence; release left Ctrl to queue",
+      holdRightHint: "Hold: press left Ctrl for a new paragraph; release right Ctrl to send",
       titleRecording: "Recording (left Ctrl + right Ctrl); release a key or click",
       titleTranscribing: "Speech recognition",
       pillIdle: "🎤 Voice",
@@ -184,7 +192,11 @@ module.exports = plugin.defineWindow((ctx) => {
   let captureReady = false
   let routeReady = false
   let finishingMulti = false
-  let finishingQueue = false
+  let finishingSide = null // "right" | "left" | null: какая Ctrl была отпущена первой
+  let pendingFinal = null // "queue" | "send" | null: вторая Ctrl отпущена во время распознавания
+  let segmentKind = "normal" // "normal" | "sentence" | "paragraph"
+  let holdSessionId = ""
+  let holdMulti = false
   let recProc = null
   let recBuf = ""
   let captureGen = 0
@@ -293,10 +305,10 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function ensureBaseAssets() {
-    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.7.0/gui/assets"
+    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.8.0/gui/assets"
     const items = [
       { dest: `${ROOT}/bin/transcribe-cli`, src: `${ASSETS}/bin/transcribe-cli`, url: `${RAW}/bin/transcribe-cli`, sha: "9abe5a2eb1ef63612c407194345183527677bba6f69bf2274db9e47c49751076", mode: "755" },
-      { dest: `${ROOT}/bin/ptt-listener.py`, src: `${ASSETS}/bin/ptt-listener.py`, url: `${RAW}/bin/ptt-listener.py`, sha: "3f32ca3f7f9893062fa3cb5b513e91684470f0799519969274b968495c56f082", mode: "644" },
+      { dest: `${ROOT}/bin/ptt-listener.py`, src: `${ASSETS}/bin/ptt-listener.py`, url: `${RAW}/bin/ptt-listener.py`, sha: "eb1cf5bc9f8fc6d4b98b4d1df1717e3bcc931e0c2e98b144417b2c740b96e056", mode: "644" },
       { dest: `${ROOT}/bin/voice-recorder.py`, src: `${ASSETS}/bin/voice-recorder.py`, url: `${RAW}/bin/voice-recorder.py`, sha: "98f5d6475cec5e4a6ac147012f8ebe4d01936476d7590dc41415c65976763851", mode: "644" },
       { dest: `${ROOT}/sounds/start.wav`, src: `${ASSETS}/sounds/start.wav`, url: `${RAW}/sounds/start.wav`, sha: "f36048517cbb40f172f17469c9d1482c4b83be44944a41938d82ba204e4c446a", mode: "644" },
       { dest: `${ROOT}/sounds/stop.wav`, src: `${ASSETS}/sounds/stop.wav`, url: `${RAW}/sounds/stop.wav`, sha: "c7bd15f61f273a24eb0501e724342704248ee3dbd70149fc0ad21d8a34276f87", mode: "644" },
@@ -685,7 +697,9 @@ module.exports = plugin.defineWindow((ctx) => {
     captureReady = false
     routeReady = false
     finishingMulti = false
-    finishingQueue = false
+    finishingSide = null
+    pendingFinal = null
+    segmentKind = "normal"
     captureSessionId = ""
   }
 
@@ -709,7 +723,9 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     setMode("transcribing")
     const multi = finishingMulti
-    const queue = finishingQueue
+    const side = finishingSide
+    const overrideAction = pendingFinal
+    const kind = segmentKind
     armTranscribeWatchdog(myGen)
     try {
       const readyOk = await fileReady(path)
@@ -766,37 +782,47 @@ module.exports = plugin.defineWindow((ctx) => {
       }
       if (text) {
         log("insert:", text)
-        logEvent("insert-begin", { len: text.length, submitMode, gen: myGen })
-        let prevText = ""
+        logEvent("insert-begin", { len: text.length, submitMode, gen: myGen, kind, side, overrideAction })
+        let existing = ""
         try {
-          prevText = Composer.Text() || ""
+          existing = Composer.Text() || ""
         } catch {}
+        const prevText = existing
         const targetSession = currentSessionId()
-        logEvent("insert-target", { targetSession, submitMode })
-        Composer.InsertText(text)
+        logEvent("insert-target", { targetSession, submitMode, kind })
+        let sep = ""
+        if (existing.length > 0) {
+          if (kind === "sentence") sep = /\s$/.test(existing) ? "" : " "
+          else if (kind === "paragraph") sep = existing.endsWith("\n\n") ? "" : existing.endsWith("\n") ? "\n" : "\n\n"
+          else sep = existing.endsWith("\n\n") ? "" : existing.endsWith("\n") ? "\n" : "\n\n"
+        }
+        const full = existing + sep + text
+        Composer.SetText(full)
+        try {
+          Composer.SetSelection(full.length, full.length)
+        } catch {}
         Composer.Focus()
         await task.wait(0.12)
         if (myGen !== captureGen) {
           logEvent("stale-recognition", { stage: "after-insert", myGen, captureGen })
           return
         }
-        if (submitMode === "insert" && !queue) {
+        if (overrideAction === "queue" || overrideAction === "send") {
+          await finalizeExplicit(text, targetSession, overrideAction)
+        } else if (side === "right") {
+          enterHold("left", targetSession, multi)
+        } else if (side === "left") {
+          enterHold("right", targetSession, multi)
+        } else if (submitMode === "insert") {
           logEvent("submit-mode-insert")
           Toast.Info(T("appTitle"), T("insertedEnter"))
-        } else if (submitMode === "confirm" && !queue) {
+        } else if (submitMode === "confirm") {
           scheduleConfirmSubmit(text, prevText, targetSession, false)
-        } else if (queue) {
-          // Явный режим очереди (отпущена только правая Ctrl): уважаем confirm-задержку,
-          // но отправляем через Ctrl+Enter (prompt.queue).
-          if (submitMode === "confirm" || submitMode === "auto") {
-            scheduleConfirmSubmit(text, prevText, targetSession, true)
-          } else {
-            await doSubmit(text, "queue", targetSession, true)
-          }
         } else {
           await doSubmit(text, "auto", targetSession, false)
         }
       } else {
+        logEvent("nothing-recognized", { side, overrideAction })
         Toast.Info(T("appTitle"), T("nothingRecognized"))
       }
     } catch (e) {
@@ -805,12 +831,94 @@ module.exports = plugin.defineWindow((ctx) => {
       toastError(String(e && e.message ? e.message : e))
     } finally {
       if (myGen === captureGen) {
-        logEvent("saved-finish", { gen: myGen })
+        logEvent("saved-finish", { gen: myGen, mode })
         resetCaptureFlags()
-        setMode("idle")
+        if (mode === "finishing" || mode === "transcribing") setMode("idle")
         void pruneRecordings()
       } else {
         logEvent("saved-stale-finish", { myGen, captureGen })
+      }
+    }
+  }
+
+  async function finalizeExplicit(text, targetSession, action) {
+    const queue = action === "queue"
+    logEvent("finalize-explicit", { action, targetSession })
+    if (submitMode === "confirm") {
+      scheduleConfirmSubmit(text, "", targetSession, queue)
+    } else {
+      await doSubmit(text, queue ? "queue" : "send", targetSession, queue)
+    }
+  }
+
+  function enterHold(side, targetSession, multi) {
+    holdSessionId = targetSession
+    holdMulti = !!multi
+    logEvent("enter-hold", { side, targetSession })
+    setMode(side === "left" ? "hold-left" : "hold-right")
+    try {
+      Toast.Show({
+        title: T("appTitle"),
+        description: T(side === "left" ? "holdLeftHint" : "holdRightHint"),
+        duration: 7,
+      })
+    } catch {}
+  }
+
+  function cancelHold(reason) {
+    if (mode === "hold-left" || mode === "hold-right") {
+      logEvent("hold-cancel", { reason, side: mode })
+      holdSessionId = ""
+      holdMulti = false
+      hideRecToast()
+      setMode("idle")
+    }
+  }
+
+  function finalizeDraft(action) {
+    const targetSession = holdSessionId || currentSessionId()
+    logEvent("hold-finalize", { action, targetSession, current: currentSessionId() })
+    if (holdSessionId && currentSessionId() !== holdSessionId) {
+      cancelHold("session-changed")
+      toastError(T("sessionChanged"))
+      return
+    }
+    if (!windowFocused || !Composer.Active()) {
+      cancelHold("lost-focus-or-composer")
+      return
+    }
+    let txt = ""
+    try {
+      txt = Composer.Text() || ""
+    } catch {}
+    holdSessionId = ""
+    holdMulti = false
+    setMode("idle")
+    if (!txt.trim()) return
+    if (submitMode === "confirm") {
+      scheduleConfirmSubmit(txt, "", targetSession, action === "queue")
+    } else {
+      void doSubmit(txt, action === "queue" ? "queue" : "send", targetSession, action === "queue")
+    }
+  }
+
+  function handleCtrlUp(side) {
+    logEvent("ctrl-up", { side, from: mode, finishingSide, pendingFinal })
+    if (mode === "hold-left" && side === "left") {
+      finalizeDraft("queue")
+      return
+    }
+    if (mode === "hold-right" && side === "right") {
+      finalizeDraft("send")
+      return
+    }
+    if (mode === "finishing" || mode === "transcribing") {
+      if (finishingSide === "right" && side === "left") {
+        pendingFinal = "queue"
+        logEvent("pending-final", { action: "queue" })
+      } else if (finishingSide === "left" && side === "right") {
+        pendingFinal = "send"
+        logEvent("pending-final", { action: "send" })
       }
     }
   }
@@ -1084,7 +1192,8 @@ module.exports = plugin.defineWindow((ctx) => {
   // --- Push-to-talk (события evdev-листенера) ---
 
   async function onPttDown() {
-    if (mode !== "idle") {
+    const fromHold = mode === "hold-left" || mode === "hold-right"
+    if (mode !== "idle" && !fromHold) {
       logEvent("ptt-down-ignored", { reason: "mode", reasonMode: mode })
       return
     }
@@ -1101,15 +1210,34 @@ module.exports = plugin.defineWindow((ctx) => {
       toastError(T("recorderNotStarted"))
       return
     }
-    logEvent("ptt-down")
+    if (fromHold && holdSessionId && currentSessionId() !== holdSessionId) {
+      logEvent("ptt-down-ignored", { reason: "hold-session-changed" })
+      toastError(T("sessionChanged"))
+      cancelHold("session-changed")
+      return
+    }
+    logEvent(fromHold ? "ptt-down-hold" : "ptt-down", { from: mode })
     if (pendingSubmit) cancelPendingSubmit("new-recording", false)
     stopSpeech()
+    let existing = ""
+    try {
+      existing = Composer.Text() || ""
+    } catch {}
+    const kind = mode === "hold-left" ? "sentence" : mode === "hold-right" ? "paragraph" : existing.trim().length > 0 ? "paragraph" : "normal"
+    const prevMode = mode
     armToken++
     captureGen++
     resetCaptureFlags()
-    captureSessionId = currentSessionId()
-    logEvent("capture-session", { captureSessionId, gen: captureGen })
-    forceMulti = false
+    segmentKind = kind
+    if (fromHold) {
+      forceMulti = holdMulti
+      captureSessionId = holdSessionId
+    } else {
+      forceMulti = false
+      captureSessionId = currentSessionId()
+    }
+    logEvent("capture-session", { captureSessionId, gen: captureGen, segmentKind, from: prevMode })
+    hideRecToast()
     setMode("arming")
     if (!sendRec("start")) {
       setMode("idle")
@@ -1138,8 +1266,8 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
-  async function onPttStop(queue) {
-    logEvent("ptt-stop", { from: mode, queue: !!queue })
+  async function onPttStop(side) {
+    logEvent("ptt-stop", { from: mode, side: side || null })
     if (mode === "arming") {
       cancelCapture()
       return
@@ -1148,7 +1276,8 @@ module.exports = plugin.defineWindow((ctx) => {
     playCue("stop")
     hideRecToast()
     finishingMulti = forceMulti
-    finishingQueue = !!queue
+    finishingSide = side || null
+    pendingFinal = null
     setMode("finishing")
     sendRec("stop")
     armFinishWatchdog(captureGen)
@@ -1168,7 +1297,8 @@ module.exports = plugin.defineWindow((ctx) => {
         playCue("stop")
         hideRecToast()
         finishingMulti = forceMulti
-        finishingQueue = false
+        finishingSide = null
+        pendingFinal = null
         setMode("finishing")
         sendRec("stop")
         armFinishWatchdog(captureGen)
@@ -1193,11 +1323,17 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     if (pendingSubmit) cancelPendingSubmit("new-recording", false)
     stopSpeech()
+    let existing = ""
+    try {
+      existing = Composer.Text() || ""
+    } catch {}
+    const kind = existing.trim().length > 0 ? "paragraph" : "normal"
     armToken++
     captureGen++
     resetCaptureFlags()
+    segmentKind = kind
     captureSessionId = currentSessionId()
-    logEvent("capture-session", { captureSessionId, gen: captureGen })
+    logEvent("capture-session", { captureSessionId, gen: captureGen, segmentKind })
     forceMulti = !!multi
     setMode("recording")
     if (!sendRec("start")) {
@@ -1230,6 +1366,9 @@ module.exports = plugin.defineWindow((ctx) => {
       }
       if (m === "transcribing" || m === "finishing") {
         return { label: T("pillTranscribing", ell), tone: "accent", title: T("titleTranscribing") }
+      }
+      if (m === "hold-left" || m === "hold-right") {
+        return { label: T("pillHold"), tone: "accent", title: T("titleHold") }
       }
       return { label: T("pillIdle"), title: T("titleIdle") }
     },
@@ -1266,6 +1405,7 @@ module.exports = plugin.defineWindow((ctx) => {
     windowFocused = !!focused
     logEvent("focus", { focused: windowFocused })
     if (!windowFocused && pendingSubmit) cancelPendingSubmit("lost-focus", true)
+    if (!windowFocused && (mode === "hold-left" || mode === "hold-right")) cancelHold("lost-focus")
     if (!windowFocused && (mode === "arming" || mode === "recording")) cancelCapture()
   })
 
@@ -1281,8 +1421,11 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     if (line === "down") void onPttDown()
     else if (line === "start") onPttStart()
-    else if (line === "stop") void onPttStop(false)
-    else if (line === "stop-queue") void onPttStop(true)
+    else if (line === "stop") void onPttStop(null)
+    else if (line === "stop-r") void onPttStop("right")
+    else if (line === "stop-l") void onPttStop("left")
+    else if (line === "ctrl-left-up") handleCtrlUp("left")
+    else if (line === "ctrl-right-up") handleCtrlUp("right")
     else if (line === "cancel") onPttCancel()
   }
 

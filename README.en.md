@@ -77,7 +77,11 @@ Or pass options:
 - **Left Ctrl + right Ctrl** (hold ≥ 0.3 s): start cue, recording, release either key → stop cue → recognition → submit.
 - Pressing/releasing another key while holding (e.g. `Ctrl+Alt+T`), or releasing before confirmation, cancels the recording without sending.
 - **Click the `🎤 Voice` pill** — same as the hotkey, by mouse.
-- **Queue:** if after speaking you release **only the right Ctrl** while still holding the left one, the message is queued (`Alt+Enter` — prompt.submit.first / QueueFirst; it joins the queue while the session is busy, or starts immediately if idle) — with the same 1 s confirmation window and Esc cancel; releasing the left Ctrl (or both) performs a normal send.
+- **Hold scenarios:**
+  - release **right Ctrl** (left held) → recognition; if left is still held — **hold** mode: pressing right Ctrl records the next phrase and appends it as a **new sentence**; releasing left Ctrl during recognition (or while holding) sends the accumulated draft to the **queue** (`Alt+Enter`);
+  - release **left Ctrl** (right held) → recognition; if right is still held — **hold** mode: pressing left Ctrl records the next phrase and appends it as a **new paragraph**; releasing right Ctrl (during recognition or while holding) **sends** the message (normal Enter);
+  - pressing both Ctrl again when the composer already has text appends the recognized phrase as a **new paragraph**;
+  - with `submitMode: "confirm"` the final send/queue also goes through the 1 s confirmation window with Esc cancel.
 - **Submit mode (`submitMode`):** `"confirm"` (default — insert, then submit after `confirmDelayMs` = 1000 ms, Esc cancels), `"auto"` (submit immediately), `"insert"` (insert only, no submit). If you switch to another session or window during confirmation, the submit is cancelled.
 - Palette command **"Voice input: Parakeet (multilingual)"** — records and recognizes with Parakeet instead of auto-selection.
 - Works only while the OpenCode window is focused; losing focus cancels the recording.
