@@ -44,6 +44,7 @@ module.exports = plugin.defineWindow((ctx) => {
   const CLI = `${ROOT}/bin/transcribe-cli`
   const LISTENER = `${ROOT}/bin/ptt-listener.py`
   const RECORDER = `${ROOT}/bin/voice-recorder.py`
+  const DICT_PATH = `${ROOT}/dictionary.json`
   const MODEL_DEFS = {
     gigaam: {
       label: "GigaAM v4",
@@ -309,7 +310,7 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function ensureBaseAssets() {
-    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.8.4/gui/assets"
+    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.9.0/gui/assets"
     const items = [
       { dest: `${ROOT}/bin/transcribe-cli`, src: `${ASSETS}/bin/transcribe-cli`, url: `${RAW}/bin/transcribe-cli`, sha: "9abe5a2eb1ef63612c407194345183527677bba6f69bf2274db9e47c49751076", mode: "755" },
       { dest: `${ROOT}/bin/ptt-listener.py`, src: `${ASSETS}/bin/ptt-listener.py`, url: `${RAW}/bin/ptt-listener.py`, sha: "eb1cf5bc9f8fc6d4b98b4d1df1717e3bcc931e0c2e98b144417b2c740b96e056", mode: "644" },
@@ -604,12 +605,106 @@ module.exports = plugin.defineWindow((ctx) => {
     return { cyr, lat }
   }
 
-  async function transcribe(wavPath, model, lang, tag) {
+  // Пользовательский словарь: ~/.local/share/voice-input/dictionary.json
+  // { "terms": ["Безье"], "replace": { "Безе": "Безье" } }
+  // terms передаются в transcribe-cli как --vocabulary для моделей, которые
+  // это умеют (Parakeet); replace применяется пост-обработкой к результату
+  // любой модели (GigaAM в transcribe.cpp не поддерживает hotwords/prompt).
+  async function ensureDictionary() {
+    try {
+      const code =
+        "import json,os,sys\n" +
+        "p=sys.argv[1]\n" +
+        "if not os.path.exists(p):\n" +
+        " os.makedirs(os.path.dirname(p),exist_ok=True)\n" +
+        " with open(p,'w',encoding='utf-8') as f:\n" +
+        "  json.dump({'terms':[],'replace':{}},f,ensure_ascii=False,indent=2)\n" +
+        "  f.write('\\n')\n"
+      await Process.RunAsync({ program: PYTHON, args: ["-c", code, DICT_PATH], timeout: 5 })
+    } catch (e) {
+      log("dictionary init error:", String(e && e.message ? e.message : e))
+    }
+  }
+
+  async function loadDictionary() {
+    const out = { terms: [], replace: {} }
+    try {
+      const r = await Process.RunAsync({ program: "/usr/bin/cat", args: [DICT_PATH], timeout: 3 })
+      if (r.ok && r.stdout) {
+        const j = JSON.parse(r.stdout)
+        if (j && Array.isArray(j.terms)) {
+          for (const x of j.terms) if (typeof x === "string" && x.trim()) out.terms.push(x.trim())
+        }
+        if (j && j.replace && typeof j.replace === "object" && !Array.isArray(j.replace)) {
+          for (const [k, v] of Object.entries(j.replace)) {
+            if (typeof k === "string" && k.trim() && typeof v === "string") out.replace[k.trim()] = v
+          }
+        }
+      }
+    } catch {}
+    try {
+      const voc = opt.vocabulary
+      if (Array.isArray(voc)) out.terms.push(...voc.map((x) => String(x).trim()).filter(Boolean))
+      else if (typeof voc === "string") out.terms.push(...voc.split(",").map((x) => x.trim()).filter(Boolean))
+      if (opt.replacements && typeof opt.replacements === "object" && !Array.isArray(opt.replacements)) {
+        for (const [k, v] of Object.entries(opt.replacements)) {
+          if (typeof k === "string" && k.trim() && typeof v === "string") out.replace[k.trim()] = v
+        }
+      }
+    } catch {}
+    out.terms = Array.from(new Set(out.terms))
+    return out
+  }
+
+  function isWordChar(ch) {
+    return !!ch && /[A-Za-zА-Яа-яЁё0-9_]/.test(ch)
+  }
+
+  function applyReplacements(text, map) {
+    if (!text || !map) return text
+    let out = text
+    const keys = Object.keys(map).filter((k) => k).sort((a, b) => b.length - a.length)
+    for (const from of keys) {
+      const to = map[from]
+      if (typeof to !== "string") continue
+      const lowerOut = out.toLowerCase()
+      const lowerFrom = from.toLowerCase()
+      let i = 0
+      let built = ""
+      let changed = false
+      while (true) {
+        const idx = lowerOut.indexOf(lowerFrom, i)
+        if (idx < 0) {
+          built += out.slice(i)
+          break
+        }
+        const before = idx > 0 ? out[idx - 1] : ""
+        const after = idx + from.length < out.length ? out[idx + from.length] : ""
+        if (isWordChar(before) || isWordChar(after)) {
+          built += out.slice(i, idx + from.length)
+          i = idx + from.length
+          continue
+        }
+        built += out.slice(i, idx) + to
+        i = idx + from.length
+        changed = true
+      }
+      if (changed) out = built
+    }
+    return out
+  }
+
+  async function transcribe(wavPath, model, lang, tag, dict) {
     const outName = `voice-out-${Date.now()}-${tag || "x"}.txt`
     logEvent("transcribe-begin", { tag, model: String(model).split("/").pop(), lang: lang || null })
     const outPath = `${App.TempDir()}/${outName}`
     const args = ["-q", "-m", model, "-o", outPath]
     if (lang) args.push("-l", lang)
+    const vocab = tag === "p" && dict && Array.isArray(dict.terms) ? dict.terms : []
+    if (vocab.length) {
+      logEvent("transcribe-vocab", { tag, count: vocab.length })
+      for (const term of vocab) args.push("--vocabulary", term)
+    }
     args.push(wavPath)
     const started = Date.now()
     const res = await Process.RunAsync({ program: CLI, args, timeout: 120 })
@@ -623,10 +718,17 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     const text = await App.ReadDataFileAsync(outName, { temp: true })
     await App.DeleteDataFileAsync(outName, { temp: true }).catch(() => {})
-    const clean = (text || "")
+    let clean = (text || "")
       .replace(/^text:\s*/i, "")
       .replace(/\(empty\)/gi, "")
       .trim()
+    if (dict && dict.replace) {
+      const fixed = applyReplacements(clean, dict.replace)
+      if (fixed !== clean) {
+        logEvent("dict-fixed", { tag, fromLen: clean.length, toLen: fixed.length })
+        clean = fixed
+      }
+    }
     return { text: clean, ms }
   }
 
@@ -636,18 +738,18 @@ module.exports = plugin.defineWindow((ctx) => {
     } catch {}
   }
 
-  async function recognizeAuto(wavPath, debug) {
+  async function recognizeAuto(wavPath, debug, dict) {
     if (!modelPaths.gigaam && !modelPaths.parakeet) {
       throw new Error(modelsDownloading ? T("noModelsDownloading") : T("noModels"))
     }
     if (!modelPaths.gigaam) {
-      const paraOnly = await transcribe(wavPath, modelPaths.parakeet, undefined, "p")
+      const paraOnly = await transcribe(wavPath, modelPaths.parakeet, undefined, "p", dict)
       debug.parakeet = paraOnly.text
       debug.ms.parakeet = paraOnly.ms
       debug.chosen = "parakeet"
       return paraOnly.text
     }
-    const giga = await transcribe(wavPath, modelPaths.gigaam, "ru", "g")
+    const giga = await transcribe(wavPath, modelPaths.gigaam, "ru", "g", dict)
     debug.gigaam = giga.text
     debug.ms.gigaam = giga.ms
     const c = counts(giga.text)
@@ -661,7 +763,7 @@ module.exports = plugin.defineWindow((ctx) => {
       return giga.text
     }
     try {
-      const para = await transcribe(wavPath, modelPaths.parakeet, undefined, "p")
+      const para = await transcribe(wavPath, modelPaths.parakeet, undefined, "p", dict)
       debug.parakeet = para.text
       debug.ms.parakeet = para.ms
       if (para.text) {
@@ -758,11 +860,13 @@ module.exports = plugin.defineWindow((ctx) => {
         ms: {},
       }
 
+      const dict = await loadDictionary()
+      debug.dictionary = { terms: dict.terms.length, replace: Object.keys(dict.replace).length }
       let text = ""
       if (multi) {
         try {
           if (!modelPaths.parakeet) throw new Error(modelsDownloading ? T("parakeetDownloading") : T("noParakeet"))
-          const p = await transcribe(path, modelPaths.parakeet, undefined, "p")
+          const p = await transcribe(path, modelPaths.parakeet, undefined, "p", dict)
           debug.parakeet = p.text
           debug.ms.parakeet = p.ms
           debug.chosen = "parakeet"
@@ -771,7 +875,7 @@ module.exports = plugin.defineWindow((ctx) => {
           debug.parakeet_error = String(e && e.message ? e.message : e)
         }
       } else {
-        text = await recognizeAuto(path, debug)
+        text = await recognizeAuto(path, debug, dict)
       }
       await writeDebug(debug)
       const overrideAction = pendingFinal
@@ -1557,6 +1661,11 @@ module.exports = plugin.defineWindow((ctx) => {
       await ensureBaseAssets()
     } catch (e) {
       log("ensureBaseAssets error:", String(e && e.message ? e.message : e))
+    }
+    try {
+      await ensureDictionary()
+    } catch (e) {
+      log("ensureDictionary error:", String(e && e.message ? e.message : e))
     }
     if (!disposed) {
       startListener()

@@ -72,6 +72,27 @@ Or pass options:
 
 `lang` can be `"ru"`, `"en"` or `"auto"` (default: follows the OpenCode interface language).
 
+## Custom dictionary and corrections
+
+File `~/.local/share/voice-input/dictionary.json` (created on startup, re-read on every dictation — no plugin reload needed):
+
+```json
+{
+  "terms": ["Безье", "OpenCode"],
+  "replace": {
+    "Безе": "Безье",
+    "Безья": "Безье",
+    "Бедья": "Безье",
+    "Bezya": "Безье",
+    "Bizya": "Безье"
+  }
+}
+```
+
+- `terms` are passed to `transcribe-cli --vocabulary` for **Parakeet** (the model with vocabulary support). **GigaAM** in transcribe.cpp does not support hotwords or context prompts — use `replace` for it.
+- `replace` is a post-processing step for any model: whole words, case-insensitive (keys are tried longest-first), each match is replaced with the given value. Handy for surnames, names, titles and terms.
+- The same can be set in the plugin `options` in `opencode.jsonc`: `"vocabulary": ["Безье"]` and `"replacements": { "Безе": "Безье" }`.
+
 ## Usage
 
 - **Left Ctrl + right Ctrl** (hold ≥ 0.3 s): start cue, recording, release either key → stop cue → recognition → submit.
