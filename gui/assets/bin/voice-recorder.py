@@ -150,9 +150,12 @@ def schedule_restore(prev_profile, delay=0.6):
 
 
 class Session:
-    def __init__(self):
+    def __init__(self, gen=0):
+        self.gen = gen
         self.frames = []
         self.lock = threading.Lock()
+        self.state_lock = threading.Lock()
+        self.restore_lock = threading.Lock()
         self.stop_ev = threading.Event()
         self.cancel = False
         self.error = None
@@ -161,6 +164,17 @@ class Session:
         self.route_thread_started = False
         self.open_done = threading.Event()
         self.prev_profile = None
+
+    def _restore_profile(self):
+        # Возвращаем A2DP только когда поток уже закрыт и не начата новая
+        # сессия (иначе можно переключить профиль посреди новой записи).
+        if self.gen != cur_gen:
+            return
+        with self.restore_lock:
+            prof = self.prev_profile
+            self.prev_profile = None
+        if prof:
+            schedule_restore(prof)
 
     def watch_route(self):
         """Дождаться, пока PipeWire переключит Bluetooth-гарнитуру в профиль
@@ -260,24 +274,31 @@ class Session:
                 frames_per_buffer=CHUNK,
                 stream_callback=self._cb,
             )
-            self.stream = st
             st.start_stream()
-            self.open_done.set()
-            if self.stop_ev.is_set():
-                # stop/cancel пришёл, пока открывался поток
-                self._close_async(st)
+            with self.state_lock:
+                self.stream = st
+                self.open_done.set()
+                taken = self.stop_ev.is_set()
+                if taken:
+                    self.stream = None
+            if taken:
+                # stop/cancel пришёл, пока открывался поток: закрываем поток и
+                # только после этого возвращаем профиль A2DP.
+                self._close_async(st, on_closed=self._restore_profile)
         except Exception as e:
             self.error = str(e)
-            self.open_done.set()
+            with self.state_lock:
+                self.open_done.set()
             if not self.stop_ev.is_set():
                 emit("error " + str(e).replace("\n", " "))
+            self._restore_profile()
 
     def start(self):
         cancel_pending_restore()
         threading.Thread(target=self._open_worker, daemon=True).start()
 
     @staticmethod
-    def _close_async(stream):
+    def _close_async(stream, on_closed=None):
         closed = threading.Event()
 
         def closer():
@@ -300,6 +321,11 @@ class Session:
             except Exception:
                 pass
             closed.set()
+            if on_closed is not None:
+                try:
+                    on_closed()
+                except Exception:
+                    pass
 
         threading.Thread(target=closer, daemon=True).start()
 
@@ -313,15 +339,19 @@ class Session:
     def stop(self, cancel=False):
         self.cancel = cancel
         self.stop_ev.set()
-        stream = self.stream
-        self.stream = None
-        # stop_ev заставляет callback вернуть paComplete — PortAudio сам
-        # останавливает поток. Не зовём stop_stream(), пока он ещё активен
-        # (это может заблокироваться). Даём callback'у ~0.25 c на завершение.
-        if not cancel and not self.open_done.is_set() and not self.ready:
-            self.open_done.wait(timeout=0.5)
+        with self.state_lock:
             stream = self.stream
             self.stream = None
+        # stop_ev заставляет callback вернуть paComplete — PortAudio сам
+        # останавливает поток. Не зовём stop_stream(), пока он ещё активен
+        # (это может заблокироваться). Если открытие ещё в процессе —
+        # дожидаемся его (в т.ч. при cancel), чтобы не переключить профиль
+        # Bluetooth посреди открытия/закрытия потока.
+        if stream is None and not self.open_done.is_set():
+            self.open_done.wait(timeout=0.5)
+            with self.state_lock:
+                stream = self.stream
+                self.stream = None
         if cancel:
             emit("cancelled")
         elif self.error:
@@ -345,12 +375,11 @@ class Session:
             except Exception as e:
                 emit("error " + str(e).replace("\n", " "))
         if stream is not None:
-            self._close_async(stream)
-        if self.prev_profile:
-            schedule_restore(self.prev_profile)
+            self._close_async(stream, on_closed=self._restore_profile)
 
 
 session = None
+cur_gen = 0
 for raw in sys.stdin:
     cmd = raw.strip()
     if cmd == "start":
@@ -362,7 +391,8 @@ for raw in sys.stdin:
             except Exception:
                 pass
             session = None
-        session = Session()
+        cur_gen += 1
+        session = Session(cur_gen)
         session.start()
     elif cmd == "stop":
         if session is not None:
@@ -373,10 +403,15 @@ for raw in sys.stdin:
             session.stop(cancel=True)
             session = None
     elif cmd == "quit":
+        prev = None
         if session is not None:
+            prev = session.prev_profile
+            session.prev_profile = None
             session.stop(cancel=True)
             session = None
         cancel_pending_restore()
+        if prev and bluez_card:
+            set_card_profile(bluez_card, prev)
         break
 
 try:

@@ -82,6 +82,7 @@ Or pass options:
   - release **left Ctrl** (right held) → recognition; if right is still held — **hold** mode: pressing left Ctrl records the next phrase and appends it as a **new paragraph**; releasing right Ctrl (during recognition or while holding) **sends** the message (normal Enter);
   - pressing both Ctrl again when the composer already has text appends the recognized phrase as a **new paragraph**;
   - with `submitMode: "confirm"` the final send/queue also goes through the 1 s confirmation window with Esc cancel.
+  - if no audio arrives from the microphone within 4 s (e.g. a wedged Bluetooth SCO transport), the plugin restarts the recorder and, for `bluez_input.*`, reconnects the headset via `bluetoothctl` before continuing.
 - **Submit mode (`submitMode`):** `"confirm"` (default — insert, then submit after `confirmDelayMs` = 1000 ms, Esc cancels), `"auto"` (submit immediately), `"insert"` (insert only, no submit). If you switch to another session or window during confirmation, the submit is cancelled.
 - Palette command **"Voice input: Parakeet (multilingual)"** — records and recognizes with Parakeet instead of auto-selection.
 - Works only while the OpenCode window is focused; losing focus cancels the recording.

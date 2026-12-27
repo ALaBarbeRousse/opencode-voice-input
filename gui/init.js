@@ -100,6 +100,7 @@ module.exports = plugin.defineWindow((ctx) => {
       recorderNotStarted: "Рекордер не запущен",
       recorderUnavailable: "Рекордер недоступен",
       micNotResponding: "Микрофон не отвечает — перезапускаю рекордер",
+      micRecoverBt: "Микрофон не отвечает — переподключаю Bluetooth-гарнитуру",
       openSession: "Откройте сессию или черновик",
       pillRecording: "🎤 запись{0}",
       pillTranscribing: "🎤 распознавание{0}",
@@ -145,6 +146,7 @@ module.exports = plugin.defineWindow((ctx) => {
       recorderNotStarted: "Recorder is not running",
       recorderUnavailable: "Recorder unavailable",
       micNotResponding: "Microphone is not responding — restarting recorder",
+      micRecoverBt: "Microphone is not responding — reconnecting Bluetooth headset",
       openSession: "Open a session or draft",
       pillRecording: "🎤 recording{0}",
       pillTranscribing: "🎤 recognizing{0}",
@@ -199,6 +201,8 @@ module.exports = plugin.defineWindow((ctx) => {
   let holdMulti = false
   let recProc = null
   let recBuf = ""
+  let recSuppressRespawn = false
+  let recoveringMic = false
   let captureGen = 0
   let captureSessionId = ""
   let pendingSubmit = null
@@ -305,11 +309,11 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function ensureBaseAssets() {
-    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.8.1/gui/assets"
+    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.8.2/gui/assets"
     const items = [
       { dest: `${ROOT}/bin/transcribe-cli`, src: `${ASSETS}/bin/transcribe-cli`, url: `${RAW}/bin/transcribe-cli`, sha: "9abe5a2eb1ef63612c407194345183527677bba6f69bf2274db9e47c49751076", mode: "755" },
       { dest: `${ROOT}/bin/ptt-listener.py`, src: `${ASSETS}/bin/ptt-listener.py`, url: `${RAW}/bin/ptt-listener.py`, sha: "eb1cf5bc9f8fc6d4b98b4d1df1717e3bcc931e0c2e98b144417b2c740b96e056", mode: "644" },
-      { dest: `${ROOT}/bin/voice-recorder.py`, src: `${ASSETS}/bin/voice-recorder.py`, url: `${RAW}/bin/voice-recorder.py`, sha: "98f5d6475cec5e4a6ac147012f8ebe4d01936476d7590dc41415c65976763851", mode: "644" },
+      { dest: `${ROOT}/bin/voice-recorder.py`, src: `${ASSETS}/bin/voice-recorder.py`, url: `${RAW}/bin/voice-recorder.py`, sha: "eee53127cc524ae71356b18a6e4272d027f9d09765a6d03d4f3cfacc9ea63ceb", mode: "644" },
       { dest: `${ROOT}/sounds/start.wav`, src: `${ASSETS}/sounds/start.wav`, url: `${RAW}/sounds/start.wav`, sha: "f36048517cbb40f172f17469c9d1482c4b83be44944a41938d82ba204e4c446a", mode: "644" },
       { dest: `${ROOT}/sounds/stop.wav`, src: `${ASSETS}/sounds/stop.wav`, url: `${RAW}/sounds/stop.wav`, sha: "c7bd15f61f273a24eb0501e724342704248ee3dbd70149fc0ad21d8a34276f87", mode: "644" },
     ]
@@ -1147,6 +1151,7 @@ module.exports = plugin.defineWindow((ctx) => {
         logEvent("recorder-exited", { exit })
         log("recorder exited:", JSON.stringify(exit))
         recProc = null
+        if (recSuppressRespawn) return
         task.delay(2, () => startRecorder())
       })
       log("recorder started")
@@ -1154,6 +1159,59 @@ module.exports = plugin.defineWindow((ctx) => {
       logEvent("recorder-spawn-error", { error: String(e && e.message ? e.message : e) })
       log("recorder start failed:", String(e && e.message ? e.message : e))
     }
+  }
+
+  async function recoverMicAfterSilence() {
+    if (recoveringMic || disposed) return
+    recoveringMic = true
+    let mac = ""
+    try {
+      const r = await Process.RunAsync({
+        program: "/usr/bin/pactl",
+        args: ["get-default-source"],
+        timeout: 3,
+      })
+      const src = ((r && r.stdout) || "").trim()
+      const m = /^bluez_input\.([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})/.exec(src)
+      if (m) mac = m[1].toUpperCase()
+    } catch {}
+    logEvent("mic-recover-begin", { mac })
+    recSuppressRespawn = true
+    try {
+      if (recProc && recProc.Running()) recProc.Kill()
+    } catch {}
+    // Даём процессу завершиться, чтобы новый рекордер открыл уже
+    // переподключённое устройство.
+    await task.wait(0.3)
+    if (mac) {
+      if (!disposed) toastError(T("micRecoverBt"))
+      try {
+        const d = await Process.RunAsync({
+          program: "/usr/bin/bluetoothctl",
+          args: ["disconnect", mac],
+          timeout: 5,
+        })
+        logEvent("mic-recover-disconnect", { ok: !!(d && d.ok), code: d && d.code })
+      } catch (e) {
+        logEvent("mic-recover-error", { stage: "disconnect", error: String(e && e.message ? e.message : e) })
+      }
+      await task.wait(0.6)
+      try {
+        const c = await Process.RunAsync({
+          program: "/usr/bin/bluetoothctl",
+          args: ["connect", mac],
+          timeout: 8,
+        })
+        logEvent("mic-recover-connect", { ok: !!(c && c.ok), code: c && c.code })
+      } catch (e) {
+        logEvent("mic-recover-error", { stage: "connect", error: String(e && e.message ? e.message : e) })
+      }
+      await task.wait(0.7)
+    }
+    recSuppressRespawn = false
+    recoveringMic = false
+    logEvent("mic-recover-end", { mac })
+    if (!disposed && !recProc) startRecorder()
   }
 
   function armFinishWatchdog(gen) {
@@ -1249,11 +1307,19 @@ module.exports = plugin.defineWindow((ctx) => {
       if (disposed || armToken !== tok) return
       if (mode === "arming" || (mode === "recording" && !announced)) {
         logEvent("start-watchdog-fire", { mode, announced, cap: captureReady, route: routeReady })
+        const noAudio = !captureReady
         toastError(T("micNotResponding"))
         cancelCapture()
-        try {
-          if (recProc && recProc.Running()) recProc.Kill()
-        } catch {}
+        if (noAudio) {
+          // Звук так и не пошёл: часто это залипший SCO-транспорт Bluetooth
+          // (в WirePlumber "Failure in Bluetooth audio transport"). Простого
+          // перезапуска рекордера недостаточно — переподключаем гарнитуру.
+          void recoverMicAfterSilence()
+        } else {
+          try {
+            if (recProc && recProc.Running()) recProc.Kill()
+          } catch {}
+        }
       }
     })
   }
