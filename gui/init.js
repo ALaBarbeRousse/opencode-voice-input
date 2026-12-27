@@ -305,7 +305,7 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function ensureBaseAssets() {
-    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.8.0/gui/assets"
+    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.8.1/gui/assets"
     const items = [
       { dest: `${ROOT}/bin/transcribe-cli`, src: `${ASSETS}/bin/transcribe-cli`, url: `${RAW}/bin/transcribe-cli`, sha: "9abe5a2eb1ef63612c407194345183527677bba6f69bf2274db9e47c49751076", mode: "755" },
       { dest: `${ROOT}/bin/ptt-listener.py`, src: `${ASSETS}/bin/ptt-listener.py`, url: `${RAW}/bin/ptt-listener.py`, sha: "eb1cf5bc9f8fc6d4b98b4d1df1717e3bcc931e0c2e98b144417b2c740b96e056", mode: "644" },
@@ -724,7 +724,6 @@ module.exports = plugin.defineWindow((ctx) => {
     setMode("transcribing")
     const multi = finishingMulti
     const side = finishingSide
-    const overrideAction = pendingFinal
     const kind = segmentKind
     armTranscribeWatchdog(myGen)
     try {
@@ -762,7 +761,8 @@ module.exports = plugin.defineWindow((ctx) => {
         text = await recognizeAuto(path, debug)
       }
       await writeDebug(debug)
-      logEvent("recognized", { chosen: debug.chosen, len: text.length, ms: debug.ms, gen: myGen })
+      const overrideAction = pendingFinal
+      logEvent("recognized", { chosen: debug.chosen, len: text.length, ms: debug.ms, gen: myGen, side, overrideAction })
       if (myGen !== captureGen) {
         logEvent("stale-recognition", { stage: "after-transcribe", myGen, captureGen })
         return
@@ -1417,6 +1417,7 @@ module.exports = plugin.defineWindow((ctx) => {
     logEvent("ptt-line", { line })
     if (line === "escape") {
       if (pendingSubmit) cancelPendingSubmit("escape", true)
+      if (mode === "hold-left" || mode === "hold-right") cancelHold("escape")
       return
     }
     if (line === "down") void onPttDown()
