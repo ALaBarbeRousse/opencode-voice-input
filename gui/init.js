@@ -310,7 +310,7 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function ensureBaseAssets() {
-    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.9.0/gui/assets"
+    const RAW = "https://raw.githubusercontent.com/ALaBarbeRousse/opencode-voice-input/v1.9.1/gui/assets"
     const items = [
       { dest: `${ROOT}/bin/transcribe-cli`, src: `${ASSETS}/bin/transcribe-cli`, url: `${RAW}/bin/transcribe-cli`, sha: "9abe5a2eb1ef63612c407194345183527677bba6f69bf2274db9e47c49751076", mode: "755" },
       { dest: `${ROOT}/bin/ptt-listener.py`, src: `${ASSETS}/bin/ptt-listener.py`, url: `${RAW}/bin/ptt-listener.py`, sha: "eb1cf5bc9f8fc6d4b98b4d1df1717e3bcc931e0c2e98b144417b2c740b96e056", mode: "644" },
@@ -685,7 +685,12 @@ module.exports = plugin.defineWindow((ctx) => {
           i = idx + from.length
           continue
         }
-        built += out.slice(i, idx) + to
+        let repl = to
+        const matched = out.slice(idx, idx + from.length)
+        if (/^[A-ZА-ЯЁ]/.test(matched) && /^[a-zа-яё]/.test(repl)) {
+          repl = repl[0].toUpperCase() + repl.slice(1)
+        }
+        built += out.slice(i, idx) + repl
         i = idx + from.length
         changed = true
       }
