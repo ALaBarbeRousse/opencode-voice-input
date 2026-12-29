@@ -18,6 +18,7 @@
 Устройство ввода: $VOICE_MIC_MATCH (подстрока имени; по умолчанию пусто —
 системный источник по умолчанию). Если задано и не найдено — default.
 """
+import json
 import os
 import select
 import subprocess
@@ -128,6 +129,41 @@ def set_card_profile(card, profile):
         pass
 
 
+PROFILE_STATE = os.path.join(
+    os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
+    "voice-input", "recorder-profile.json",
+)
+
+
+def load_saved_profile(card):
+    try:
+        with open(PROFILE_STATE, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if data.get("card") == card and data.get("profile"):
+            return str(data["profile"])
+    except Exception:
+        pass
+    return None
+
+
+def save_saved_profile(card, profile):
+    try:
+        os.makedirs(os.path.dirname(PROFILE_STATE), exist_ok=True)
+        tmp = PROFILE_STATE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"card": card, "profile": profile}, fh)
+        os.replace(tmp, PROFILE_STATE)
+    except Exception:
+        pass
+
+
+def clear_saved_profile():
+    try:
+        os.unlink(PROFILE_STATE)
+    except Exception:
+        pass
+
+
 def cancel_pending_restore():
     global _restore_timer
     with _restore_lock:
@@ -140,13 +176,34 @@ def schedule_restore(prev_profile, delay=0.6):
     global _restore_timer
     if not bluez_card or not prev_profile:
         return
+
+    def do_restore():
+        set_card_profile(bluez_card, prev_profile)
+        clear_saved_profile()
+
     with _restore_lock:
         if _restore_timer is not None:
             _restore_timer.cancel()
-        t = threading.Timer(delay, lambda: set_card_profile(bluez_card, prev_profile))
+        t = threading.Timer(delay, do_restore)
         t.daemon = True
         _restore_timer = t
         t.start()
+
+
+def recover_saved_profile():
+    """Вернуть A2DP, если прошлый процесс был убит до восстановления профиля."""
+    if not bluez_card:
+        return
+    saved = load_saved_profile(bluez_card)
+    if not saved:
+        return
+    cur = get_card_profile(bluez_card)
+    if cur and "headset" in cur.lower():
+        set_card_profile(bluez_card, saved)
+    clear_saved_profile()
+
+
+recover_saved_profile()
 
 
 class Session:
@@ -263,8 +320,16 @@ class Session:
                 cur = get_card_profile(bluez_card)
                 if cur and "headset" not in cur.lower():
                     self.prev_profile = cur
+                    save_saved_profile(bluez_card, cur)
                     set_card_profile(bluez_card, "headset-head-unit-cvsd")
                     time.sleep(0.05)
+                else:
+                    # Предыдущая сессия могла не успеть вернуть профиль
+                    # (отменённый таймер / перезапуск рекордера) — сохраняем,
+                    # куда возвращаться после окончания этой записи.
+                    saved = load_saved_profile(bluez_card)
+                    if saved:
+                        self.prev_profile = saved
             st = pa.open(
                 format=pyaudio.paInt16,
                 channels=CHANNELS,
@@ -412,6 +477,7 @@ for raw in sys.stdin:
         cancel_pending_restore()
         if prev and bluez_card:
             set_card_profile(bluez_card, prev)
+        clear_saved_profile()
         break
 
 try:
